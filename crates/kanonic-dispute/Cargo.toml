@@ -1,0 +1,16 @@
+[package]
+name = "kanonic-dispute"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+kanonic-tags = { path = "../kanonic-tags" }
+kanonic-tree = { path = "../kanonic-tree" }
+kanonic-machine = { path = "../kanonic-machine" }
+kanonic-load = { path = "../kanonic-load" }
+kanonic-commit = { path = "../kanonic-commit" }
+kanonic-fixture = { path = "../kanonic-fixture" }
+serde_json.workspace = true
+serde.workspace = true
+blake3.workspace = true

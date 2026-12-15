@@ -1,0 +1,8 @@
+# The spec root (spec §1) hashes the spec's files exactly as they are on disk (`include_bytes!` in
+# crates/kanonic-machine/src/spec.rs): a checkout that converted line endings would build another spec root, and every
+# claim it made would name another spec. So every text file is LF in every checkout, and the binary files are never
+# converted.
+* text=auto eol=lf
+*.bin binary
+*.png binary
+*.safetensors binary

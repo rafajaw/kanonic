@@ -1,0 +1,13 @@
+[package]
+name = "kanonic-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+kanonic-machine = { path = "../kanonic-machine" }
+kanonic-load = { path = "../kanonic-load" }
+blake3.workspace = true
+
+[dev-dependencies]
+kanonic-dispute = { path = "../kanonic-dispute" }

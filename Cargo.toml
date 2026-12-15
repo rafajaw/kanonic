@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/kanonic-tags",
+    "crates/kanonic-machine",
+    "crates/kanonic-load",
+    "crates/kanonic-commit",
+    "crates/kanonic-lutgen",
+    "crates/kanonic-fixture",
+    "crates/kanonic-tree",
+    "crates/kanonic-dispute",
+    "crates/kanonic-cli",
+    "crates/kanonic-tokenizer",
+    "crates/kanonic-api",
+    "crates/kanonic-gpu",
+]
+resolver = "2"
+
+[workspace.dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+blake3 = "1"
+
+# The loader tests quantize the whole synthetic fixture (~0.2e9 elements); opt-level 0 makes that unreasonably slow
+# under `cargo test`.
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 1

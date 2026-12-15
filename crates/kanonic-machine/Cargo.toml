@@ -1,0 +1,15 @@
+[package]
+name = "kanonic-machine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bit-exact integer reference machine for K3-Q (normative spec: spec/K3Q-SPEC.md)"
+
+[dependencies]
+kanonic-load = { path = "../kanonic-load" }
+kanonic-tags = { path = "../kanonic-tags" }
+kanonic-tree = { path = "../kanonic-tree" }
+blake3.workspace = true
+serde_json = "1"
+
+[dev-dependencies]

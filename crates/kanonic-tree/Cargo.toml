@@ -1,0 +1,12 @@
+[package]
+name = "kanonic-tree"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+blake3.workspace = true
+kanonic-tags = { path = "../kanonic-tags" }
+
+[dev-dependencies]
+serde_json.workspace = true

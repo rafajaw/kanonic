@@ -1,0 +1,12 @@
+[package]
+name = "kanonic-lutgen"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "K3-Q's nonlinearity tables (spec §5) and the per-head exp(A_log) table (spec §3.2), computed exactly in integer fixed point"
+
+[dependencies]
+
+[dev-dependencies]
+kanonic-load = { path = "../kanonic-load" }
+serde_json = "1"

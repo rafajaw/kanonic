@@ -1,0 +1,89 @@
+{
+  "generator": "crates/kanonic-lutgen (kanonic lutgen)",
+  "precision": "exact: integer fixed point at 320 fractional bits, a rounding accepted only farther than 2^-128 output units from the boundary; RNE to the output grid",
+  "spec": "K3Q-SPEC.md section 5",
+  "endianness": "little",
+  "indexing": "table[input i16 as u16 bit pattern]; out-of-domain indices store the clamped-boundary entry so raw lookup == clamp-then-lookup",
+  "tables": {
+    "L_sig": {
+      "file": "L_sig.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "uint16le",
+      "in_format": "Q6.9 int16",
+      "out_format": "Q1.15 uint16, saturated to 32767",
+      "clamp": "no input clamp (full i16 domain); output saturates to 32767 for x >~ 11.09 (RNE(sigmoid(x)*2^15) = 32768 does not fit the Q1.15 output)",
+      "blake3": "f4a17b429e182f98cb4d13ba5b63b38bf61b40b53b7fa8cd7fb0b9ee90b7d638"
+    },
+    "L_silu": {
+      "file": "L_silu.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "int16le",
+      "in_format": "Q6.9 int16",
+      "out_format": "Q6.9 int16 (RNE, saturating)",
+      "clamp": "no input clamp (full i16 domain); no saturation fires",
+      "blake3": "9b3c53f1473430c835dc91a30ea3922051155d7cf30d57074f04b074b70ddb4e"
+    },
+    "L_exp": {
+      "file": "L_exp.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "uint16le",
+      "in_format": "Q5.10 int16, clamped to [-32768, 0]",
+      "out_format": "Q0.16 uint16, saturating",
+      "clamp": "positive inputs clamp to x = 0; entry for x = 0 is e^0*2^16 = 65536 saturated to 65535",
+      "blake3": "55924e082810500ee62a1c45e059f794d8c4e39342a54d650bc5ba9d4acde3c4"
+    },
+    "L_tanh4": {
+      "file": "L_tanh4.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "int16le",
+      "in_format": "Q6.9 int16",
+      "out_format": "Q3.12 int16 (RNE, saturating)",
+      "clamp": "no input clamp (full i16 domain); no saturation fires",
+      "blake3": "10d3ddd7a61f1d5aa7708679d866769886000529ebc59af5c7b4650d593dd7bb"
+    },
+    "L_tanh25": {
+      "file": "L_tanh25.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "int16le",
+      "in_format": "Q6.9 int16",
+      "out_format": "Q5.10 int16 (RNE, saturating)",
+      "clamp": "no input clamp (full i16 domain); no saturation fires",
+      "blake3": "6d47137ca28fc017c62665327ce5b9f7a972d87eb897a48dc63ff93938f05f97"
+    },
+    "L_expg": {
+      "file": "L_expg.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "uint16le",
+      "in_format": "Q3.12 int16, clamped to [-20480, 0]",
+      "out_format": "Q0.16 uint16, saturating",
+      "clamp": "inputs clamp to [-20480, 0]; entry for x = 0 is 65536 saturated to 65535",
+      "blake3": "b5621300d3138633bd92fed50010ed9a51ebc681c89afa3dfe7df3bdad932ae0"
+    },
+    "L_sp": {
+      "file": "L_sp.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "int16le",
+      "in_format": "Q6.9 int16",
+      "out_format": "Q6.9 int16 (RNE, saturating)",
+      "clamp": "no input clamp (full i16 domain); output saturates at 32767 only for x within one ulp of the Q6.9 ceiling (softplus(x) ~ x there); added 2026-08-10 for gate branch (b)",
+      "blake3": "57ad53a8f4053afbc73e4e15a8ca0ade8e7b1e5b916d534fb30774c22d1f089f"
+    },
+    "L_alog": {
+      "file": "L_alog.bin",
+      "entries": 65536,
+      "bytes": 131072,
+      "element": "int16le",
+      "in_format": "the raw bf16 word of A_log[h] (indexed by its 16 bits, not by an i16 input)",
+      "out_format": "Q4.11 int16: RNE(exp(A_log)·2^11), saturating to 32767",
+      "clamp": "no input clamp; x > 3 saturates to 32767, x < -9 rounds to 0; a non-finite word's entry is 0 and is never read (the model refuses the word)",
+      "blake3": "8d0cce004f22bf73c9fd37c9862fb40817f39a07cc734cc929f510bb0cb9285b"
+    }
+  }
+}

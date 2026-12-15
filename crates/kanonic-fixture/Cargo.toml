@@ -1,0 +1,14 @@
+[package]
+name = "kanonic-fixture"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A synthetic K3.1-architecture checkpoint for tests: seeded, K3.1's real storage format, derived from no real weight"
+
+[dependencies]
+serde_json = "1"
+kanonic-commit = { path = "../kanonic-commit" }
+
+[dev-dependencies]
+kanonic-load = { path = "../kanonic-load" }
+kanonic-machine = { path = "../kanonic-machine" }

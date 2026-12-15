@@ -1,0 +1,3 @@
+# Lake's package and build cache: never committed (several GB).
+.lake/
+lake-packages/

@@ -1,0 +1,32 @@
+[package]
+name = "kanonic-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The one command-line tool: the operator, the challenger, the verifier, the referee, and the machine's tools"
+
+[lib]
+name = "kanonic_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kanonic"
+path = "src/main.rs"
+
+[[bin]]
+name = "kanonic-tools"
+path = "src/bin/kanonic-tools.rs"
+
+[dependencies]
+kanonic-dispute = { path = "../kanonic-dispute" }
+kanonic-api = { path = "../kanonic-api" }
+kanonic-tags = { path = "../kanonic-tags" }
+kanonic-machine = { path = "../kanonic-machine" }
+kanonic-load = { path = "../kanonic-load" }
+kanonic-commit = { path = "../kanonic-commit" }
+kanonic-fixture = { path = "../kanonic-fixture" }
+kanonic-lutgen = { path = "../kanonic-lutgen" }
+kanonic-tree = { path = "../kanonic-tree" }
+kanonic-gpu = { path = "../kanonic-gpu" }
+serde_json.workspace = true
+blake3.workspace = true

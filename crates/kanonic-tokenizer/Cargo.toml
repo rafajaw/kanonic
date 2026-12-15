@@ -1,0 +1,12 @@
+[package]
+name = "kanonic-tokenizer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+kanonic-machine = { path = "../kanonic-machine" }
+kanonic-load = { path = "../kanonic-load" }
