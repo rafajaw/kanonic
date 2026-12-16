@@ -165,6 +165,7 @@ settles disputes on-chain using this core.
 |---|---|
 | [`SECURITY_CONSIDERATIONS.md`](SECURITY_CONSIDERATIONS.md) | **for integrators, in full:** what you must bound and enforce, and why |
 | [`SECURITY.md`](SECURITY.md) | how to report a vulnerability, privately |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | how to contribute, and how releases are versioned |
 | [`docs/limits.md`](docs/limits.md) | the scope and boundaries, and the sizes an integrator plans for |
 | [`docs/fidelity.md`](docs/fidelity.md) | how close K3-Q is to the model as its publisher serves it |
 | [`docs/results.md`](docs/results.md) | what was measured on the real model, and what this tree reproduces |
