@@ -172,9 +172,12 @@ pub fn load_verifier_model(paths: &VerifierPaths, needs: &Needs) -> Result<Model
 }
 
 /// [`load_verifier_model`] for a referee that keeps no weights: the model holding exactly `needs`, its config
-/// and every byte read from `files` (fetched and checked against the trusted model root as they are read). A model that
-/// does not load is an error, never a panic: the referee could not rule. A fetch that fails unwinds with
-/// [`kanonic_load::files::Unavailable`], as every read of the fetched files does.
+/// and every byte read from `files`. **The checking is the provider's:** pass a `kanonic_commit::VerifiedFiles` made
+/// from the model root you pinned (`VerifiedFiles::first_load`), which checks every byte against that root as it is
+/// read. A [`kanonic_load::files::Dir`] is trusted as it is, unchecked. A model that does not load (weights outside the
+/// load bound, a file the loader refuses) is an `Err`: the referee could not rule. A fetch that fails unwinds instead,
+/// with [`kanonic_load::files::Unavailable`], as every read of the fetched files does: the referee could not rule
+/// either.
 pub fn load_verifier_model_from(files: std::sync::Arc<dyn kanonic_load::files::CheckpointFiles>, needs: &Needs) -> Result<Model, String> {
     // The verifier's load marker (`VERIFY_MODEL_LOAD`, printed only when a test asks): counted HERE, at the loader's own
     // entry, so a second load anywhere above it is seen (it was the CLI wrapper's entry).
