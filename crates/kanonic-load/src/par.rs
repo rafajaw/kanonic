@@ -8,9 +8,13 @@
 //! The thread count is the caller's ([`set_threads`], the CLI's `--threads N`; the library reads no
 //! environment), else `available_parallelism`, fixed at its first use. A matrix too
 //! small for two chunks of [`MIN_ROWS_PER_CHUNK`] runs as one chunk on the caller's thread.
+//!
+//! **A thread the OS refuses is not a failure.** Each worker is asked for with `Builder::spawn_scoped`, which returns
+//! the refusal (`Scope::spawn` panics on it). A refused chunk runs on the caller's thread, in its place in the chunk
+//! order: the same values, more slowly. A referee whose machine is short of threads still rules.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The fewest rows a chunk is given: below this, a thread spawn costs more than the rows it would compute.
 pub const MIN_ROWS_PER_CHUNK: usize = 64;
@@ -41,8 +45,18 @@ pub(crate) fn chunks_min(n: usize, min: usize) -> Vec<Range<usize>> {
     (0..t).map(|i| (i * size).min(n)..((i + 1) * size).min(n)).filter(|r| !r.is_empty() || n == 0).collect()
 }
 
+/// A scoped worker running `f`, or `None` when the OS refuses the thread: the caller then runs that chunk itself.
+fn spawn_worker<'scope, R: Send + 'scope>(sc: &'scope std::thread::Scope<'scope, '_>, f: impl FnOnce() -> R + Send + 'scope) -> Option<std::thread::ScopedJoinHandle<'scope, R>> {
+    #[cfg(test)]
+    if tests::is_refused() {
+        return None;
+    }
+    std::thread::Builder::new().spawn_scoped(sc, f).ok()
+}
+
 /// Run `f` on each chunk of `0..n` and return the results in chunk order. One chunk runs on the caller's thread; more
-/// run under `std::thread::scope`. A worker's panic is re-raised here, so an assertion inside `f` still aborts the run.
+/// run under `std::thread::scope`, each on its own worker, or on the caller's thread when the OS refuses the worker. A
+/// worker's panic is re-raised here, so an assertion inside `f` still aborts the run.
 pub fn par_chunks<R: Send>(n: usize, f: impl Fn(Range<usize>) -> R + Sync) -> Vec<R> {
     par_chunks_min(n, MIN_ROWS_PER_CHUNK, f)
 }
@@ -68,11 +82,30 @@ pub fn par_chunks_mut_min<T: Send, R: Send>(
     if parts.len() <= 1 {
         return parts.into_iter().map(|(r, s)| f(r, s)).collect();
     }
+    // Each chunk waits in its slot, so a refused worker leaves its sub-slice for the caller's thread to take.
+    let slots: Vec<Mutex<Option<(Range<usize>, &mut [T])>>> = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
     std::thread::scope(|sc| {
         let f = &f;
-        let hs: Vec<_> = parts.into_iter().map(|(r, s)| sc.spawn(move || f(r, s))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        let hs: Vec<_> = slots.iter().map(|slot| spawn_worker(sc, move || {
+            let (r, s) = take_chunk(slot);
+            f(r, s)
+        })).collect();
+        hs.into_iter()
+            .zip(&slots)
+            .map(|(h, slot)| match h {
+                Some(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                None => {
+                    let (r, s) = take_chunk(slot);
+                    f(r, s)
+                }
+            })
+            .collect()
     })
+}
+
+/// The chunk waiting in `slot`: taken once, by its worker or by the caller's thread.
+fn take_chunk<'a, T>(slot: &Mutex<Option<(Range<usize>, &'a mut [T])>>) -> (Range<usize>, &'a mut [T]) {
+    slot.lock().unwrap_or_else(|p| p.into_inner()).take().expect("each chunk runs once")
 }
 
 /// [`par_chunks`] over [`chunks_min`]: the same contract (chunk order, a worker's panic re-raised), a caller-given
@@ -84,14 +117,70 @@ pub fn par_chunks_min<R: Send>(n: usize, min: usize, f: impl Fn(Range<usize>) ->
     }
     std::thread::scope(|s| {
         let f = &f;
-        let hs: Vec<_> = cs.into_iter().map(|r| s.spawn(move || f(r))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        let hs: Vec<_> = cs.into_iter().map(|r| (r.clone(), spawn_worker(s, move || f(r)))).collect();
+        hs.into_iter()
+            .map(|(r, h)| match h {
+                Some(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                None => f(r),
+            })
+            .collect()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Refuse every `n`-th worker asked for on this thread (0: none).
+        static REFUSE_EVERY: Cell<usize> = const { Cell::new(0) };
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn is_refused() -> bool {
+        let n = REFUSE_EVERY.get();
+        let asked = ASKED.get() + 1;
+        ASKED.set(asked);
+        n > 0 && asked % n == 0
+    }
+
+    /// **A worker the OS refuses runs its chunk on the caller's thread**, in its place: both helpers return what they
+    /// return with every worker granted, in chunk order, with every worker refused and with every second one refused (a
+    /// granted chunk next to a refused one). The refusal is seeded here, where `Builder::spawn_scoped` reports it. Each
+    /// chunk records the thread it ran on: granted, none runs on the caller's; refused, some do (or the run proves
+    /// nothing).
+    #[test]
+    fn a_refused_worker_runs_its_chunk_inline_in_chunk_order() {
+        let n = 5000;
+        assert!(chunks(n).len() > 2, "the premise: several chunks (threads {})", threads());
+        let me = std::thread::current().id();
+        // The rows in order, and how many chunks of each helper ran on the caller's thread.
+        let run = || {
+            let parts = par_chunks(n, |r| (std::thread::current().id() == me, r.collect::<Vec<_>>()));
+            let mut v = vec![0usize; n * 3];
+            let sums = par_chunks_mut_min(&mut v, 3, MIN_ROWS_PER_CHUNK, |r, s| {
+                for (i, item) in r.clone().zip(s.chunks_exact_mut(3)) {
+                    item.copy_from_slice(&[i, 2 * i, 3 * i]);
+                }
+                (std::thread::current().id() == me, r.sum::<usize>())
+            });
+            let inline = (parts.iter().filter(|p| p.0).count(), sums.iter().filter(|p| p.0).count());
+            (parts.into_iter().flat_map(|p| p.1).collect::<Vec<_>>(), v, sums.into_iter().map(|p| p.1).collect::<Vec<_>>(), inline)
+        };
+        let (rows, stamped, sums, inline) = run();
+        assert_eq!(rows, (0..n).collect::<Vec<_>>());
+        assert_eq!(inline, (0, 0), "granted: every chunk ran on a worker");
+        for every in [1, 2] {
+            REFUSE_EVERY.set(every);
+            ASKED.set(0);
+            let got = run();
+            REFUSE_EVERY.set(0);
+            assert!(got.3 .0 > 0 && got.3 .1 > 0, "every {every}: no chunk ran on the caller's thread ({:?}), so this run proves nothing", got.3);
+            assert_eq!(got.0, rows, "par_chunks, every {every}-th worker refused");
+            assert_eq!((&got.1, &got.2), (&stamped, &sums), "par_chunks_mut_min, every {every}-th worker refused");
+        }
+    }
 
     #[test]
     fn chunks_cover_every_row_once_in_order() {
