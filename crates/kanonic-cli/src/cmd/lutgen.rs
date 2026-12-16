@@ -2,8 +2,10 @@
 //!
 //! ```text
 //! kanonic-tools lutgen <out-dir>
+//!   exit 0  the tables are written
 //!   exit 2  anything but ONE argument, or an argument that starts with `--` (this tool takes no flag): nothing is
 //!           written
+//!   An output that cannot be written stops it with a panic (exit 101): it runs on its operator's own files.
 //! ```
 pub fn main() {
     let a: Vec<String> = crate::args().skip(1).collect();

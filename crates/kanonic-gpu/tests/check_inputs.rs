@@ -1,7 +1,8 @@
 //! `kanonic-gpu-check` on inputs it must refuse, through the built binary and with no card: a vector file of another
-//! family, an AF1 file that holds nothing or is cut or carries a tail, an argument it does not read. Each is exit 2
-//! (unusable, never a verdict) and is decided before a device is opened; a well-formed AF1 file passes that point and
-//! the run then stops at the device or the PTX.
+//! family, an AF1 file that holds nothing or is cut or carries a tail, an argument it does not read. An argument is
+//! exit 2 (`GPU_CHECK_REFUSED`), a vector file or the PTX exit 3 (`GPU_CHECK_UNUSABLE`); neither is a verdict, and
+//! each is decided before a device is opened; a well-formed AF1 file passes that point and the run then stops at the
+//! device or the PTX.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,7 +72,7 @@ fn a_wrong_empty_cut_or_padded_af1_file_is_refused_before_any_device() {
             let file = write(&dir, "af1.bin", bytes);
             let (code, stdout, stderr) = check(&["--ptx", "/nonexistent/k3q_kernels.ptx", "--vectors", &exact, flag, &file]);
             let named = stderr.contains(&format!("GPU_CHECK_UNUSABLE: {flag} {file}: not the AF1 store's vectors")) && stderr.contains(reason);
-            if code != Some(2) || !named || stdout.contains("device:") || stdout.contains("checked") {
+            if code != Some(3) || !named || stdout.contains("device:") || stdout.contains("checked") {
                 wrong.push(format!("{flag}, {what}: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
             }
         }
@@ -81,7 +82,7 @@ fn a_wrong_empty_cut_or_padded_af1_file_is_refused_before_any_device() {
     for flag in ["--af1b", "--af1m"] {
         let file = write(&dir, "af1.bin", &good);
         let (code, stdout, stderr) = check(&["--ptx", "/nonexistent/k3q_kernels.ptx", "--vectors", &exact, flag, &file]);
-        if code != Some(2) || !stderr.contains("GPU_CHECK_UNUSABLE") || stderr.contains("vectors") || stdout.contains("checked") {
+        if code != Some(3) || !stderr.contains("GPU_CHECK_UNUSABLE") || stderr.contains("vectors") || stdout.contains("checked") {
             wrong.push(format!("{flag}, the well-formed control: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
         }
     }
@@ -107,18 +108,18 @@ fn an_argument_the_checker_does_not_read_is_refused() {
     for (what, extra, reason) in &cases {
         let args: Vec<&str> = base.iter().copied().chain(extra.iter().copied()).collect();
         let (code, stdout, stderr) = check(&args);
-        if code != Some(2) || !stderr.contains(&format!("GPU_CHECK_UNUSABLE: {reason}")) || stdout.contains("device:") {
+        if code != Some(2) || !stderr.contains(&format!("GPU_CHECK_REFUSED: {reason}")) || stdout.contains("device:") {
             wrong.push(format!("{what}: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
         }
     }
     // A file of another kind where the exact vectors belong is the file's fault, by name, with no device.
     let (code, stdout, stderr) = check(&["--ptx", "/nonexistent/k3q_kernels.ptx", "--vectors", &af1]);
-    if code != Some(2) || !stderr.contains(&format!("GPU_CHECK_UNUSABLE: --vectors {af1}: not the exact vectors")) || stdout.contains("device:") {
+    if code != Some(3) || !stderr.contains(&format!("GPU_CHECK_UNUSABLE: --vectors {af1}: not the exact vectors")) || stdout.contains("device:") {
         wrong.push(format!("the AF1 file as the exact vectors: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
     }
     // The control: the same arguments spelled right are not refused as arguments.
     let (code, _, stderr) = check(&["--ptx", "/nonexistent/k3q_kernels.ptx", "--vectors", &exact, "--af1m", &af1, "--bench"]);
-    if code != Some(2) || stderr.contains("argument") || stderr.contains("takes a file") || stderr.contains("twice") || stderr.contains("vectors") {
+    if code != Some(3) || stderr.contains("argument") || stderr.contains("takes a file") || stderr.contains("twice") || stderr.contains("vectors") {
         wrong.push(format!("the well-formed control: exit {code:?}, stderr {stderr:?}"));
     }
     std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
@@ -135,18 +136,20 @@ fn the_qualify_mode_refuses_what_is_not_its_run_and_judges_the_corpus_first() {
     let empty = dir.join("empty");
     std::fs::create_dir(&empty).expect("an empty corpus directory");
     let empty = empty.to_str().expect("a UTF-8 path").to_string();
-    let cases: [(&str, Vec<&str>, &str); 6] = [
-        ("an empty corpus directory", vec!["--ptx", &ptx, "--qualify", &empty], "the exact vectors"),
-        ("a family flag beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--mid", &ptx], "--qualify runs alone: --mid is another run's"),
-        ("the bench beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--bench"], "--qualify runs alone: --bench is another run's"),
-        ("the control with no qualification", vec!["--ptx", &ptx, "--vectors", &ptx, "--wrong-readback", "1"], "--wrong-readback goes with --qualify DIR"),
-        ("a control that is not a number", vec!["--ptx", &ptx, "--qualify", &empty, "--wrong-readback", "first"], "--wrong-readback first: a readback's number"),
-        ("no directory", vec!["--ptx", &ptx, "--qualify"], "--qualify takes a file"),
+    // Each case's exit: 2 (refused, `GPU_CHECK_REFUSED`) for the call, 3 (`GPU_CHECK_UNUSABLE`) for a vector file.
+    let cases: [(&str, Vec<&str>, i32, &str); 6] = [
+        ("an empty corpus directory", vec!["--ptx", &ptx, "--qualify", &empty], 3, "the exact vectors"),
+        ("a family flag beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--mid", &ptx], 2, "--qualify runs alone: --mid is another run's"),
+        ("the bench beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--bench"], 2, "--qualify runs alone: --bench is another run's"),
+        ("the control with no qualification", vec!["--ptx", &ptx, "--vectors", &ptx, "--wrong-readback", "1"], 2, "--wrong-readback goes with --qualify DIR"),
+        ("a control that is not a number", vec!["--ptx", &ptx, "--qualify", &empty, "--wrong-readback", "first"], 2, "--wrong-readback first: a readback's number"),
+        ("no directory", vec!["--ptx", &ptx, "--qualify"], 2, "--qualify takes a file"),
     ];
     let mut wrong = Vec::new();
-    for (what, args, reason) in &cases {
+    for (what, args, want, reason) in &cases {
         let (code, stdout, stderr) = check(args);
-        if code != Some(2) || !stderr.contains("GPU_CHECK_UNUSABLE") || !stderr.contains(reason) || stdout.contains("GPU_QUALIFIED") || stderr.contains("CUDA") {
+        let tag = if *want == 2 { "GPU_CHECK_REFUSED" } else { "GPU_CHECK_UNUSABLE" };
+        if code != Some(*want) || !stderr.contains(tag) || !stderr.contains(reason) || stdout.contains("GPU_QUALIFIED") || stderr.contains("CUDA") {
             wrong.push(format!("{what}: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
         }
     }
@@ -177,18 +180,20 @@ fn the_fp64_lifetime_mode_refuses_what_is_not_its_run_before_any_device() {
     let empty = dir.join("empty");
     std::fs::create_dir(&empty).expect("an empty corpus directory");
     let empty = empty.to_str().expect("a UTF-8 path").to_string();
-    let cases: [(&str, Vec<&str>, bool, &str); 6] = [
-        ("no directory", vec!["--ptx", &ptx, "--fp64-lifetime"], true, "--fp64-lifetime takes a file"),
-        ("a family flag beside it", vec!["--ptx", &ptx, "--fp64-lifetime", &empty, "--mid", &ptx], true, "--fp64-lifetime runs alone: --mid is another run's"),
-        ("the qualification beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--fp64-lifetime", &empty], true, "--qualify runs alone: --fp64-lifetime is another run's"),
-        ("the route not asked for", vec!["--ptx", &ptx, "--fp64-lifetime", &empty], false, "--fp64-lifetime needs K3Q_GPU_FP64=1"),
-        ("a PTX that is not there", vec!["--ptx", "/nonexistent/k3q_kernels.ptx", "--fp64-lifetime", &empty], true, "/nonexistent/k3q_kernels.ptx: "),
-        ("an empty corpus directory", vec!["--ptx", &ptx, "--fp64-lifetime", &empty], true, "round 1: "),
+    // Each case's exit: 2 (refused, `GPU_CHECK_REFUSED`) for the call, 3 (`GPU_CHECK_UNUSABLE`) for the PTX or a set.
+    let cases: [(&str, Vec<&str>, bool, i32, &str); 6] = [
+        ("no directory", vec!["--ptx", &ptx, "--fp64-lifetime"], true, 2, "--fp64-lifetime takes a file"),
+        ("a family flag beside it", vec!["--ptx", &ptx, "--fp64-lifetime", &empty, "--mid", &ptx], true, 2, "--fp64-lifetime runs alone: --mid is another run's"),
+        ("the qualification beside it", vec!["--ptx", &ptx, "--qualify", &empty, "--fp64-lifetime", &empty], true, 2, "--qualify runs alone: --fp64-lifetime is another run's"),
+        ("the route not asked for", vec!["--ptx", &ptx, "--fp64-lifetime", &empty], false, 2, "--fp64-lifetime needs K3Q_GPU_FP64=1"),
+        ("a PTX that is not there", vec!["--ptx", "/nonexistent/k3q_kernels.ptx", "--fp64-lifetime", &empty], true, 3, "/nonexistent/k3q_kernels.ptx: "),
+        ("an empty corpus directory", vec!["--ptx", &ptx, "--fp64-lifetime", &empty], true, 3, "round 1: "),
     ];
     let mut wrong = Vec::new();
-    for (what, args, on, reason) in &cases {
+    for (what, args, on, want, reason) in &cases {
         let (code, stdout, stderr) = run(args, *on);
-        if code != Some(2) || !stderr.contains("GPU_CHECK_UNUSABLE") || !stderr.contains(reason) || stdout.contains("FP64_LIFETIME") || stderr.contains("CUDA") {
+        let tag = if *want == 2 { "GPU_CHECK_REFUSED" } else { "GPU_CHECK_UNUSABLE" };
+        if code != Some(*want) || !stderr.contains(tag) || !stderr.contains(reason) || stdout.contains("FP64_LIFETIME") || stderr.contains("CUDA") {
             wrong.push(format!("{what}: exit {code:?}, stdout {stdout:?}, stderr {stderr:?}"));
         }
     }

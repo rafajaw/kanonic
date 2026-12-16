@@ -7,6 +7,10 @@
 //! ```text
 //! kanonic-tools layer --model DIR --layer L --out DIR [--tokens N] [--seed S] [--dsa-topk K]
 //!           [--routed-experts all|none]
+//!   exit 0  the layer's boundaries and operands are written
+//!   exit 2  refused: a flag is missing or refused, or a value does not parse: nothing is written
+//!   A file it reads or writes that fails (the model, an output) stops it with a panic (exit 101): it runs on its
+//!   operator's own files.
 //! ```
 //! `--routed-experts none`: the RUN is unchanged (the MoE still runs), but
 //! the dump carries no routed expert, so it serves only a comparison of the attention half. Over T > 2048

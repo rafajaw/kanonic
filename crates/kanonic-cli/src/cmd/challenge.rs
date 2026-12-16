@@ -16,8 +16,10 @@
 //!                   [--gpu PTX|host [--gpu-test-vectors DIR]]
 //!   exit 0  no divergence: the posts replay exactly
 //!   exit 1  a divergence: the first trench whose root differs, or the first drawn token that differs
-//!   exit 2  the posts are malformed or the reply has not ended, they name rules or weights this challenger does not
-//!           hold, post 0 is another request, or the device asked for does not open
+//!   exit 2  refused: the posts are malformed or the reply has not ended, they name rules or weights this challenger
+//!           does not hold, post 0 is another request, or a flag is refused. Nothing was replayed
+//!   exit 3  this machine failed: the device asked for does not open or qualify, or the model's commitment does not
+//!           check. Nothing was replayed
 //! ```
 //!
 //! `--gpu` runs the replay on a device (`docs/cli.md`). A device that does not open stops the command: a replay that

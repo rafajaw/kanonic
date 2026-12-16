@@ -288,7 +288,7 @@ fn a_card_is_opened_with_the_vector_sets_it_is_qualified_on() {
     let _ = std::fs::remove_dir_all(root().join("out/flags-card"));
     let claim = common::explicit(&["claim", "--positions", "2", "--posts", posts, "--gpu", "out/flags-none.ptx", "--gpu-test-vectors", "out/flags-none"]);
     let (code, err) = run(&claim.iter().map(String::as_str).collect::<Vec<_>>());
-    if code == 0 || code == 2 || !err.contains("--gpu: out/flags-none.ptx: ") || err.contains("needs --gpu-test-vectors") {
+    if code != 3 || !err.contains("--gpu: out/flags-none.ptx: ") || err.contains("needs --gpu-test-vectors") {
         wrong.push(format!("a claim whose PTX is not there, with the flag: exit {code}, stderr {err}"));
     }
     assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
@@ -415,9 +415,9 @@ fn the_binary_has_no_default_model_input_or_output() {
     for f in ["--temp", "--top-p", "--max-output-tokens", "--state-commit-interval"] {
         cases.push((decoding(f), format!("kanonic claim: missing {f}")));
     }
+    // A commitment naming another root than the trusted one is the machine's model failing its check: exit 3 (below).
     let mut wrong_root = full(&["--model-root"]);
     wrong_root.extend(["--model-root".to_string(), other.clone()]);
-    cases.push((wrong_root, format!("carries the model root {hex}, not --model-root {other}")));
     let decision = |drop: &str| -> Vec<String> {
         let mut v: Vec<String> = ["claim", "--options", "1,2", "--prompt", "4", "--temp", "1", "--state-commit-interval", "4", "--tokens", "spec/tokens1000.json", "--posts", posts, "--nonce", &"ab".repeat(32), "--model", fx, "--commitment", commit, "--model-root", &hex]
             .iter()
@@ -453,6 +453,11 @@ fn the_binary_has_no_default_model_input_or_output() {
         if code != 2 || !err.contains(want.as_str()) || err.contains("panicked") {
             fails.push(format!("{args:?}: exit {code}, expected 2 with `{want}`: {}", err.lines().last().unwrap_or("")));
         }
+    }
+    let want = format!("carries the model root {hex}, not --model-root {other}");
+    let (code, err) = run(&wrong_root.iter().map(String::as_str).collect::<Vec<_>>());
+    if code != 3 || !err.contains(&want) || err.contains("panicked") {
+        fails.push(format!("{wrong_root:?}: exit {code}, expected 3 with `{want}`: {}", err.lines().last().unwrap_or("")));
     }
     // The honest control: every input named, the claim runs.
     let (code, err) = run(&full(&[]).iter().map(String::as_str).collect::<Vec<_>>());

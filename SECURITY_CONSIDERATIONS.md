@@ -278,7 +278,8 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
    must hold a failed GPU run followed by the CPU's rerun of the whole rule (duty 6).
 5. **Never count a referee's failure as a party's silence.** A referee that crashes, runs out of memory or misses its
    window has not ruled. Re-run the ruling elsewhere. Do not let it lapse the challenge, and do not let it convict the
-   claim.
+   claim. `kanonic verify` exits 0 (Refuted) or 1 (Fraud) for a ruling and 4 for a void; 2 (refused), 3 (could not
+   rule), 101 (a panic) and a killed process are no outcome at all (`docs/cli.md`, the exit table).
 6. **Size a GPU referee for the CPU's rule too.** The referee chooses its backend: the CPU (its threads,
    `--threads N`), or a GPU (`Model::set_backend` with `kanonic_gpu::backend::GpuBackend`, `kanonic verify --gpu`).
    - Any failure of the GPU's run makes the CPU run the whole rule (§4). So a GPU referee needs the CPU referee's RAM

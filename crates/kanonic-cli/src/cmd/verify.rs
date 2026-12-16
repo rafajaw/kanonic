@@ -8,10 +8,14 @@
 //! ```text
 //! kanonic verify --posts DIR --transcript FILE [--accepted-starts FILE] [--gpu PTX|host]
 //!                (--model DIR --commitment FILE --model-root HEX | --weights DIR --model-root HEX [--keep DIR])
-//!   exit 1  FRAUD: the transcript replays to a ruling of fraud. The claim is false.
 //!   exit 0  REFUTED: the challenge the transcript records fails. It is not a verdict on the claim.
-//!   exit 2  the transcript is void (it does not replay exactly), which is never a ruling; or the posts are malformed
-//!   exit 3  COULD NOT RULE: the weights the rule reads could not be fetched and checked. No ruling and no void
+//!   exit 1  FRAUD: the transcript replays to a ruling of fraud. The claim is false.
+//!   exit 2  REFUSED: a flag, the posts (malformed, or not a claim this verifier admits) or the transcript file (not
+//!           there, or unreadable). Nothing was judged: no ruling and no void
+//!   exit 3  COULD NOT RULE: this machine failed: the weights the rule reads could not be fetched and checked, the
+//!           model does not load or its commitment does not check, or the transcript does not fit in memory. No
+//!           ruling and no void
+//!   exit 4  VOID: the transcript does not replay exactly. Never a ruling: the move it carries stays owed
 //! ```
 //!
 //! `--weights DIR` is a referee that keeps no weights: the model package (`commit.json`, the Merkle nodes
@@ -108,11 +112,11 @@ fn read_transcript<R: std::io::Read>(
     let extra = len.saturating_sub(n as u64);
     let Ok(extra) = usize::try_from(extra) else {
         eprintln!("--transcript {path}: {len} bytes does not fit this process's address space");
-        std::process::exit(2);
+        std::process::exit(3);
     };
     if head.try_reserve(extra).is_err() {
         eprintln!("--transcript {path}: {len} bytes does not fit in this process's memory");
-        std::process::exit(2);
+        std::process::exit(3);
     }
     // The read cap in widened arithmetic: max(1 MiB head, derived total) + 1. `max` is a checked u64, so the add saturates at the edge rather than wrapping.
     let want = max.saturating_sub(n as u64).saturating_add(1);
@@ -202,12 +206,12 @@ fn verify_main() {
     })
     .unwrap_or_else(|e| {
         println!("VOID TRANSCRIPT: {e}. It does not replay, so it rules nothing.");
-        std::process::exit(2);
+        std::process::exit(4);
     });
     let TranscriptLayout { layers, globals, half, .. } = layout;
     let void = |e: kanonic_dispute::transcript::TranscriptVoid| -> ! {
         println!("VOID TRANSCRIPT: {e:?}. It does not replay, so it rules nothing.");
-        std::process::exit(2);
+        std::process::exit(4);
     };
     println!(
         "verifier: {} bytes of transcript; loads layers {layers:?}{}{}",
@@ -252,12 +256,12 @@ fn verify_decision(a: &std::collections::BTreeMap<String, String>, machine: &kan
     })
     .unwrap_or_else(|e| {
         println!("VOID TRANSCRIPT: {e}. It does not replay, so it rules nothing.");
-        std::process::exit(2);
+        std::process::exit(4);
     });
     let TranscriptLayout { layers, globals, half, .. } = layout;
     let void = |e: kanonic_dispute::transcript::TranscriptVoid| -> ! {
         println!("VOID TRANSCRIPT: {e:?}. It does not replay, so it rules nothing.");
-        std::process::exit(2);
+        std::process::exit(4);
     };
     println!(
         "verifier: {} bytes of decision transcript; loads layers {layers:?}{}{}",

@@ -20,8 +20,10 @@
 //!                      [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]]
 //!   exit 0  TOKENS MATCH: every draw compared is the posted id
 //!   exit 1  TOKEN MISMATCH: the first pass whose draw is not the posted id, with both ids
-//!   exit 2  nothing was checked: the posts are malformed or are a decision claim's, there is no output id, the list
-//!           cannot be a reply to the request, a flag is refused, or the device asked for does not open
+//!   exit 2  refused, nothing was checked: the posts are malformed or are a decision claim's, there is no output id,
+//!           the list cannot be a reply to the request, or a flag is refused
+//!   exit 3  this machine failed, nothing was checked: the device asked for does not open or qualify, or the model's
+//!           commitment does not check
 //! ```
 //!
 //! Run from the repository root.

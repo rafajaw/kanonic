@@ -110,10 +110,10 @@ fn the_game_is_played_to_its_end_through_the_binary() {
         let t = format!("{OUT}/mid-{what}.transcript");
         std::fs::write(root().join(&t), bytes).expect("write");
         let (rc, log) = verify("mid", &t);
-        assert!(rc == 2 && log.contains("VOID TRANSCRIPT") && !log.contains("FRAUD"), "a transcript one byte {what}: {log}");
+        assert!(rc == 4 && log.contains("VOID TRANSCRIPT") && !log.contains("FRAUD"), "a transcript one byte {what}: {log}");
     }
     let (rc, log) = verify("honest", &format!("{OUT}/mid.transcript"));
-    assert!(rc == 2 && log.contains("VOID TRANSCRIPT") && !log.contains("FRAUD"), "a transcript replayed against other posts: {log}");
+    assert!(rc == 4 && log.contains("VOID TRANSCRIPT") && !log.contains("FRAUD"), "a transcript replayed against other posts: {log}");
 
     // A substituted token (drawn by pass 5), the operator computing on from it: the trench's root agrees, and the token
     // is disputed directly, with no reveal.
@@ -131,7 +131,7 @@ fn the_game_is_played_to_its_end_through_the_binary() {
         assert_eq!(rc, 0, "{fraud}: the seeded claim is published: {log}");
         let t = format!("{OUT}/{name}.transcript");
         let (rc, log) = dispute(name, &format!("{name}-op"), &["--transcript", &t]);
-        assert!(rc == 3 && log.contains("NO VALID REVEAL of Ops") && !log.contains("FRAUD"), "{fraud}: {log}");
+        assert!(rc == 5 && log.contains("NO VALID REVEAL of Ops") && !log.contains("FRAUD"), "{fraud}: {log}");
         assert!(!root().join(&t).exists(), "{fraud}: a game that was not ruled leaves no transcript");
     }
 

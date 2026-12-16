@@ -99,7 +99,8 @@ fn assemble<D: kanonic_gpu::backend::Device + 'static>(
 
 /// The backend `--gpu` names, over the `--gpu-devices` devices ([`DEVICES_FLAG`]), for a model of `layers` layers: `host`
 /// the host device (N of them: the tests' stand-in for cards), or a PTX's cards 0..N, each opened and qualified
-/// ([`open_card_at`]). `None` with no `--gpu`; `Err` names the first card that did not open.
+/// ([`open_card_at`]). `None` with no `--gpu`; `Err` names the first card that did not open or qualify (exit 3 at the
+/// callers: this machine failed). A device count the model cannot hold is a refused flag (exit 2), here.
 pub(crate) fn build_backend(
     a: &BTreeMap<String, String>,
     layers: usize,
@@ -109,7 +110,8 @@ pub(crate) fn build_backend(
     let n = get_device_count(a, tool);
     let gpu = a.get("gpu")?;
     if n > layers {
-        return Some(Err(format!("--{DEVICES_FLAG} {n}: the model has {layers} layers (each device holds at least one)")));
+        eprintln!("{tool}: --{DEVICES_FLAG} {n}: the model has {layers} layers (each device holds at least one)");
+        std::process::exit(2);
     }
     Some(if gpu == "host" {
         let cards = (0..n).map(|_| kanonic_gpu::backend::GpuBackend::build(host_device(), gpu_options(a, tool))).collect();
@@ -251,12 +253,12 @@ pub(crate) fn report_device(name: &str, st: &kanonic_gpu::backend::GpuStats) {
 
 /// Install on `model` the device `--gpu` names: `host` (the host device), or a PTX's card ([`open_card`]). `None` with
 /// no `--gpu`. For a command that must not finish on the CPU when a device was asked for (a replay, a token check: a
-/// run that fell back would be read, and timed, as the device's): a card that does not open is said, and the command
-/// stops (exit 2).
+/// run that fell back would be read, and timed, as the device's): a card that does not open or qualify is said, and the
+/// command stops (exit 3: this machine failed).
 pub(crate) fn install_device(a: &BTreeMap<String, String>, model: &mut kanonic_machine::model::Model, tool: &str) -> Option<Device> {
     let (b, d) = build_backend(a, model.cfg.num_hidden_layers, tool)?.unwrap_or_else(|e| {
         eprintln!("{tool}: --gpu: {e}");
-        std::process::exit(2);
+        std::process::exit(3);
     });
     model.set_backend(b);
     Some(d)

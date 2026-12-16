@@ -27,6 +27,10 @@
 //!   kanonic-tools claim ... [--seed-fraud garbage-root:P | trace:P | mid:P | state-leaf:P | hidden-state:P | token:P
 //!                         | mac:auto | mac:tensor,row,col,delta | media:P | truncate:k | overrun:1]   a lie, on purpose
 //! kanonic claim --options A,B,... --prompt P --temp τ --state-commit-interval K ...   a decision claim (spec §8.8)
+//!   exit 0  the claim is made: its posts are written
+//!   exit 2  refused: a flag, a request the machine does not take, or a posts or kept directory that is not fresh
+//!   exit 3  this machine failed: the model's commitment does not check, the device asked for does not open or
+//!           qualify, or a file could not be written
 //! ```
 
 use kanonic_dispute::operator::{run_token_claim_with, ClaimError, ClaimEvent, ClaimRun, Drafter, PromptLookup, Seed, TokenClaim};
@@ -39,14 +43,14 @@ use kanonic_machine::sites::Sites;
 use std::collections::BTreeMap;
 
 
-/// **A directory this claim writes its `<prefix>-<n>.bin` files into**: created when absent, and REFUSED (exit 2) when it
-/// already holds one. A reader takes every `post-<j>.bin` it finds as this claim's, so posts an earlier, longer claim
+/// **A directory this claim writes its `<prefix>-<n>.bin` files into**: created when absent (one that cannot be created:
+/// exit 3), and REFUSED (exit 2) when it already holds one. A reader takes every `post-<j>.bin` it finds as this claim's, so posts an earlier, longer claim
 /// left there would read as this claim's tail; a stale kept trench or snapshot would answer a dispute
 /// for another claim.
 fn require_fresh_dir(dir: &std::path::Path, prefix: &str, flag: &str) {
     std::fs::create_dir_all(dir).unwrap_or_else(|e| {
         eprintln!("--{flag} {}: {e}", dir.display());
-        std::process::exit(2)
+        std::process::exit(3)
     });
     let want = format!("{prefix}-");
     let stale = std::fs::read_dir(dir)
@@ -67,7 +71,7 @@ fn publish(dir: &std::path::Path, name: &str, bytes: &[u8]) {
     let (partial, path) = (dir.join(format!("{name}.partial")), dir.join(name));
     std::fs::write(&partial, bytes).and_then(|_| std::fs::rename(&partial, &path)).unwrap_or_else(|e| {
         eprintln!("kanonic claim: {}: {e}", path.display());
-        std::process::exit(2)
+        std::process::exit(3)
     });
 }
 
@@ -207,7 +211,10 @@ fn parse_fraud(spec: &str) -> Fraud {
 /// run. The posts are the CPU's, byte for byte: every read of the state is preceded by `sync_state`.
 fn set_device(a: &BTreeMap<String, String>, model: &mut kanonic_machine::model::Model) -> Option<super::gpu::Device> {
     let layers = model.cfg.num_hidden_layers;
-    let (b, d) = super::gpu::build_backend(a, layers, "kanonic claim")?.unwrap_or_else(|e| panic!("--gpu: {e}"));
+    let (b, d) = super::gpu::build_backend(a, layers, "kanonic claim")?.unwrap_or_else(|e| {
+        eprintln!("kanonic claim: --gpu: {e}");
+        std::process::exit(3)
+    });
     model.set_backend(b);
     Some(d)
 }

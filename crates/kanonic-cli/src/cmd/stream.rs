@@ -24,6 +24,12 @@
 //!                    bytes, a tool's: the draw's cost does not depend on it), one draw a call at N = 1 as the
 //!                    generation draws, in parallel over each chunk at N > 1 as `check-tokens` draws.
 //!
+//!   exit 0  the state file or the output is written
+//!   exit 2  refused: no subcommand, a flag is missing or refused, or a value does not parse
+//!   exit 3  this machine failed: the card asked for does not open or qualify
+//!   A file it reads or writes that fails (the model, a state, the token list, an output) stops it with a panic
+//!   (exit 101): it runs on its operator's own files.
+//!
 //! `layer` also records, per layer, the site counters and pre-clamp amax survey, and the peak of the
 //! input and the post-attention RMSNorm outputs SEPARATELY (the machine pools both under one site
 //! name), computed from the captured norm inputs (`B1_x_attn_in`, `B3_x_ffn_in`) and each norm's γ.
@@ -146,7 +152,10 @@ fn open_gpu(a: &BTreeMap<String, String>, model: &mut Model) -> Option<(String, 
         model.set_backend(Box::new(b));
         Some((name, stats))
     } else if let Some(ptx) = a.get("gpu") {
-        let dev = super::gpu::open_card(a, ptx).unwrap_or_else(|e| panic!("--gpu: {e}"));
+        let dev = super::gpu::open_card(a, ptx).unwrap_or_else(|e| {
+            eprintln!("kanonic-tools stream: --gpu: {e}");
+            std::process::exit(3)
+        });
         let b = kanonic_gpu::backend::GpuBackend::build(dev, super::gpu::gpu_options(a, "kanonic-tools stream"));
         let (name, stats) = (b.device_name(), b.stats());
         model.set_backend(Box::new(b));

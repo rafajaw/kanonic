@@ -29,8 +29,12 @@
 //!                 [--force-trench J | --force-token P | --force-score P] [--transcript FILE]
 //!   exit 0  nothing to dispute, or the (forced) challenge is refuted
 //!   exit 1  fraud ruled
-//!   exit 3  no valid reveal from the operator's data: the request stays open and the embedder's deadline rules
-//!   exit 2  malformed posts, or usage
+//!   exit 2  refused: malformed posts, usage, or a challenge the posts or the operator's data do not hold. Nothing was
+//!           judged
+//!   exit 3  this machine failed: the model's commitment does not check, evidence could not be built from its own
+//!           replay, or the transcript could not be written. Nothing was judged
+//!   exit 4  the evidence is void: never a ruling, and the move stays owed
+//!   exit 5  no valid reveal from the operator's data: the request stays open and the embedder's deadline rules
 //! ```
 //!
 //! Run from the repository root.
@@ -110,8 +114,8 @@ fn decision_tree_dispute(
                             Some(Err(v)) => format!("{v:?}"),
                             _ => "no digests of this trench's shape".to_string(),
                         };
-                        println!("NO VALID REVEAL of {node:?} from the claim's own data ({why}): the request stays open, and the claim loses at the embedder's deadline.");
-                        std::process::exit(3);
+                        println!("NO VALID REVEAL of {node:?} from the claim's own data ({why}): the request stays open, and the claim loses only if no valid reveal arrives by the embedder's deadline.");
+                        std::process::exit(5);
                     }
                 }
             }
@@ -126,11 +130,11 @@ fn decision_tree_dispute(
             Phase::AwaitEvidence { at } => {
                 let ev = kanonic_dispute::play::evidence(&game, model, &held).unwrap_or_else(|| {
                     eprintln!("no evidence could be built at {at:?}");
-                    std::process::exit(2);
+                    std::process::exit(3);
                 });
                 let Some(bytes) = kanonic_dispute::moves::encode_evidence(game.cfg(), &ev) else {
                     eprintln!("the evidence at {at:?} holds a value that is not canonical");
-                    std::process::exit(2);
+                    std::process::exit(3);
                 };
                 println!("evidence at {at:?}: {} bytes ({} input vector(s))", bytes.len(), ev.inputs.len());
                 if let Some((layers, globals, half)) = game.needs() {
@@ -138,7 +142,7 @@ fn decision_tree_dispute(
                 }
                 if let Err(v) = game.submit_bytes(model, &bytes) {
                     eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
-                    std::process::exit(2);
+                    std::process::exit(4);
                 }
                 transcript.extend_from_slice(&bytes);
             }
@@ -146,7 +150,7 @@ fn decision_tree_dispute(
                 if let Some(path) = a.get("transcript") {
                     std::fs::write(path, &transcript).unwrap_or_else(|e| {
                         eprintln!("--transcript {path}: {e}");
-                        std::process::exit(2);
+                        std::process::exit(3);
                     });
                     println!("transcript: {path}, {} bytes", transcript.len());
                 }
@@ -261,7 +265,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
     let ev = kanonic_dispute::adjudicate::evidence_for_token(&shape, &own, game.known(), q);
     let Some(bytes) = kanonic_dispute::moves::encode_evidence(game.cfg(), &ev) else {
         eprintln!("the evidence holds a value that is not canonical");
-        std::process::exit(2);
+        std::process::exit(3);
     };
     println!("evidence at the score: {} bytes ({} input vector(s))", bytes.len(), ev.inputs.len());
     if let Some((layers, globals, half)) = game.needs() {
@@ -275,7 +279,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
                 t.extend_from_slice(&bytes);
                 std::fs::write(path, &t).unwrap_or_else(|e| {
                     eprintln!("--transcript {path}: {e}");
-                    std::process::exit(2);
+                    std::process::exit(3);
                 });
                 println!("transcript: {path}, {} bytes", t.len());
             }
@@ -292,7 +296,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
         }
         Err(v) => {
             eprintln!("VOID EVIDENCE: {v:?}");
-            std::process::exit(2);
+            std::process::exit(4);
         }
     }
 }
@@ -450,8 +454,8 @@ pub fn main() {
                             Some(Err(v)) => format!("{v:?}"),
                             _ => "no digests of this trench's shape".to_string(),
                         };
-                        println!("NO VALID REVEAL of {node:?} from the operator's data ({why}): the request stays open, and the claim loses at the embedder's deadline.");
-                        std::process::exit(3);
+                        println!("NO VALID REVEAL of {node:?} from the operator's data ({why}): the request stays open, and the claim loses only if no valid reveal arrives by the embedder's deadline.");
+                        std::process::exit(5);
                     }
                 }
             }
@@ -500,12 +504,12 @@ pub fn main() {
                 };
                 let Some(ev) = ev else {
                     eprintln!("no evidence could be built at {at:?}");
-                    std::process::exit(2);
+                    std::process::exit(3);
                 };
                 let siblings: usize = ev.inputs.iter().map(|i| i.siblings.len()).sum::<usize>() + ev.pre.as_ref().map_or(0, |p| p.siblings.len());
                 let Some(bytes) = kanonic_dispute::moves::encode_evidence(game.cfg(), &ev) else {
                     eprintln!("the evidence at {at:?} holds a value that is not canonical");
-                    std::process::exit(2);
+                    std::process::exit(3);
                 };
                 println!(
                     "evidence at {at:?}: {} bytes ({} input vector(s), {siblings} sibling digest(s), {})",
@@ -518,7 +522,7 @@ pub fn main() {
                 }
                 if let Err(v) = game.submit_bytes(&model, &bytes) {
                     eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
-                    std::process::exit(2);
+                    std::process::exit(4);
                 }
                 transcript.extend_from_slice(&bytes);
             }
@@ -527,7 +531,7 @@ pub fn main() {
                 if let Some(path) = a.get("transcript") {
                     std::fs::write(path, &transcript).unwrap_or_else(|e| {
                         eprintln!("--transcript {path}: {e}");
-                        std::process::exit(2);
+                        std::process::exit(3);
                     });
                     println!("transcript: {path}, {} bytes", transcript.len());
                 }

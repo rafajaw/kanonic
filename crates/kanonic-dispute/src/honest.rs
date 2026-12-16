@@ -56,8 +56,9 @@ impl MachinePaths {
     }
 
     /// From a tool's flags: ALL THREE machine flags, each refused by name when missing (exit 2), and the
-    /// commitment's model root equal to `--model-root`, else refused by name (exit 2): the root is the user's trust
-    /// anchor, and a commitment file that carries another root (another model, a stale file) is never loaded.
+    /// commitment's model root equal to `--model-root`, else stopped by name (exit 3: this machine's model does not
+    /// check, as a commitment file that does not read): the root is the user's trust anchor, and a commitment file that
+    /// carries another root (another model, a stale file) is never loaded.
     pub fn from_args(a: &std::collections::BTreeMap<String, String>, tool: &str) -> Self {
         let missing: Vec<String> = MACHINE_FLAGS.iter().filter(|k| !a.contains_key(**k)).map(|k| format!("--{k}")).collect();
         if !missing.is_empty() {
@@ -75,7 +76,7 @@ impl MachinePaths {
         let commitment: std::path::PathBuf = a["commitment"].clone().into();
         let carried = read_root_checked(&commitment).unwrap_or_else(|e| {
             eprintln!("{tool}: --commitment {}: {e}", commitment.display());
-            std::process::exit(2)
+            std::process::exit(3)
         });
         if carried != trusted {
             eprintln!(
@@ -84,7 +85,7 @@ impl MachinePaths {
                 hex32(&carried),
                 hex32(&trusted)
             );
-            std::process::exit(2);
+            std::process::exit(3);
         }
         let p = MachinePaths { ckpt: a["model"].clone().into(), commitment, weights: None, keep: None, root: Default::default() };
         let _ = p.root.set(trusted);

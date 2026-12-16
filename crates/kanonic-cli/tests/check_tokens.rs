@@ -202,7 +202,8 @@ fn the_output_tokens_are_checked_with_no_regard_for_trenches() {
 
 /// What cannot be checked is refused (exit 2), and nothing is called a match: no id, an id the vocabulary does not
 /// hold, more ids than the request allows, an id after the stop token, a file that is not a token file, a decision
-/// claim, a chunk outside its bounds, an unknown flag, and a device that is asked for wrongly or does not open.
+/// claim, a chunk outside its bounds, an unknown flag, and a device that is asked for wrongly. A device that does not
+/// open is this machine failing (exit 3), with no match either.
 #[test]
 fn what_cannot_be_checked_is_refused() {
     let dir = fresh("refusals");
@@ -254,7 +255,10 @@ fn what_cannot_be_checked_is_refused() {
         if got.2.contains("needs --gpu-test-vectors") {
             bad.borrow_mut().push(format!("{tool}: --gpu-test-vectors was given and not read: {}", got.2));
         }
-        refused(&format!("{tool}: a card that does not open"), got, "--gpu: out/check-tokens-none.ptx: ");
+        let verdict = got.1.lines().any(|l| l.starts_with("TOKENS") || l.starts_with("TOKEN MISMATCH") || l.contains("DIVERGENCE"));
+        if got.0 != 3 || !got.2.contains("--gpu: out/check-tokens-none.ptx: ") || verdict {
+            bad.borrow_mut().push(format!("{tool}: a card that does not open: exit {} (want 3), a verdict printed: {verdict}: {}", got.0, got.2.lines().last().unwrap_or("")));
+        }
     }
     // The stated limit: the game played in one process takes no device.
     refused("dispute --gpu", kanonic(&["dispute", "--posts", &honest, "--gpu", "host"]), "unknown flag --gpu");

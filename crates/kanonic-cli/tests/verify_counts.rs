@@ -120,14 +120,14 @@ fn the_verifier_counts_one_preflight_one_load_and_one_adjudication() {
     let short = root().join(format!("{OUT}/decision-trench-short.bin"));
     std::fs::write(&short, &whole[..whole.len() - 1]).expect("the short transcript");
     let (rc, out, err) = verify(&dir, &short, true);
-    assert!(rc == 2 && out.contains("VOID TRANSCRIPT") && count(&err, "VERIFY_PREFLIGHT") == 1
+    assert!(rc == 4 && out.contains("VOID TRANSCRIPT") && count(&err, "VERIFY_PREFLIGHT") == 1
         && count(&err, "VERIFY_MODEL_LOAD") == 0 && count(&err, "VERIFY_ADJUDICATION") == 0, "a short evidence: {out}{err}");
 
     // A refused decision token target: the nine-byte target alone, only the preflight.
     let target = root().join(format!("{OUT}/decision-token-target.bin"));
     std::fs::write(&target, kanonic_dispute::transcript::encode_target(kanonic_dispute::game::Target::Token(3))).expect("encode");
     let (rc, out, err) = verify(&dir, &target, true);
-    assert!(rc == 2 && out.contains("VOID TRANSCRIPT") && out.contains("Refused(Target(Token(3)))")
+    assert!(rc == 4 && out.contains("VOID TRANSCRIPT") && out.contains("Refused(Target(Token(3)))")
         && count(&err, "VERIFY_PREFLIGHT") == 1 && count(&err, "VERIFY_MODEL_LOAD") == 0 && count(&err, "VERIFY_ADJUDICATION") == 0,
         "a decision token target: {out}{err}");
 

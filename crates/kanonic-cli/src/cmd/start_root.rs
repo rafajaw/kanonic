@@ -7,7 +7,8 @@
 //! ```text
 //! kanonic start-root --state FILE --model DIR --commitment FILE --model-root HEX
 //!   exit 0  the line on stdout: `<64 hex> <position>`
-//!   exit 2  a flag is missing or refused, the state does not read, or it fails the model's checks
+//!   exit 2  refused: a flag is missing or refused, the state does not read, or it fails the model's checks
+//!   exit 3  this machine failed: the model's commitment does not read, or names another root than --model-root
 //! ```
 //!
 //! **A start's prompt is NOT private.** Every challenger replays from the start's state, so its bytes go to them, and an

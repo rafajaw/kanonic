@@ -9,6 +9,10 @@
 //! ```text
 //! kanonic-tools dump --model DIR --tokens JSON --out DIR
 //!          [--positions N] [--operands 0|1] [--boundaries 0|1]
+//!   exit 0  the outputs asked for are written (`--operands`, `--boundaries`: both by default)
+//!   exit 2  refused: a flag is missing or refused, or a value does not parse: nothing is written
+//!   A file it reads or writes that fails (the model, the token list, an output) stops it with a panic (exit 101): it
+//!   runs on its operator's own files.
 //! ```
 //!
 //! Layout of `--out`:

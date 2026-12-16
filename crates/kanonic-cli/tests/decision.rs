@@ -149,7 +149,7 @@ fn a_decision_score_disputes_and_its_transcript_verifies() {
     let t = std::fs::read(root().join("out/decision-dispute/honest.bin")).expect("the honest transcript");
     std::fs::write(root().join("out/decision-dispute/truncated.bin"), &t[..t.len() - 1]).expect("the truncated transcript");
     let (rc, log) = kanonic(&["verify", "--posts", dir, "--transcript", "out/decision-dispute/truncated.bin"]);
-    assert!(rc == 2 && log.contains("VOID TRANSCRIPT"), "a truncated transcript is void: {log}");
+    assert!(rc == 4 && log.contains("VOID TRANSCRIPT"), "a truncated transcript is void: {log}");
     assert!(!log.contains("verifier: holds"), "and NO model was loaded: {log}");
 }
 
@@ -233,7 +233,7 @@ fn a_decision_claims_tree_is_a_dispute() {
     let forged = kanonic_dispute::posts::DecisionPost { ops_root, ..post };
     std::fs::write(&path, kanonic_dispute::wire::encode_decision_post(&forged).expect("encodes")).expect("write the forged root");
     let (rc, log) = kanonic(&["dispute", "--posts", dir, "--operator", dir]);
-    assert!(rc == 3 && log.contains("opened at a decision trench") && log.contains("NO VALID REVEAL"), "a decision claim's tree is a dispute, and its defender owes a reveal: rc {rc}, {log}");
+    assert!(rc == 5 && log.contains("opened at a decision trench") && log.contains("NO VALID REVEAL"), "a decision claim's tree is a dispute, and its defender owes a reveal: rc {rc}, {log}");
 }
 
 /// **The decision dispute honours its forced targets, and refuses the wrong ones before any load.** The parsed
@@ -264,7 +264,7 @@ fn the_decision_dispute_honours_its_forced_targets_before_any_load() {
     let target = format!("{dir}/verify-token-target.bin");
     std::fs::write(root().join(&target), kanonic_dispute::transcript::encode_target(kanonic_dispute::game::Target::Token(3))).expect("encode the target");
     let (rc, out, err) = kanonic_split(&["verify", "--posts", dir, "--transcript", &target], &[("K3Q_VERIFY_COUNTS", "1")]);
-    assert!(rc == 2 && out.contains("VOID TRANSCRIPT") && out.contains("Refused(Target(Token(3)))"), "the verifier's tag-1 target: {out}{err}");
+    assert!(rc == 4 && out.contains("VOID TRANSCRIPT") && out.contains("Refused(Target(Token(3)))"), "the verifier's tag-1 target: {out}{err}");
     assert!(marker_count(&err, "VERIFY_PREFLIGHT") == 1 && marker_count(&err, "VERIFY_MODEL_LOAD") == 0 && marker_count(&err, "VERIFY_ADJUDICATION") == 0 && !out.contains("VERIFY_"), "only the preflight, on stderr: {out}{err}");
     // The release binary reads no TESTING switch: the same verify through `kanonic`, the switch set, says
     // so and prints no marker (its ruling is the same).
@@ -272,7 +272,7 @@ fn the_decision_dispute_honours_its_forced_targets_before_any_load() {
     c.args(common::explicit(&["verify", "--posts", dir, "--transcript", &target])).current_dir(root()).env("K3Q_VERIFY_COUNTS", "1");
     let o = c.output().expect("run kanonic");
     let (rrc, rout, rerr) = (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
-    assert!(rrc == 2 && rout.contains("Refused(Target(Token(3)))"), "the release binary's ruling: {rout}{rerr}");
+    assert!(rrc == 4 && rout.contains("Refused(Target(Token(3)))"), "the release binary's ruling: {rout}{rerr}");
     assert!(marker_count(&rerr, "VERIFY_PREFLIGHT") == 0 && rerr.contains("K3Q_VERIFY_COUNTS is set: a TESTING switch, read by kanonic-tools, not by this binary"), "no marker from the release binary: {rerr}");
     let trench = format!("{dir}/verify-trench.bin");
     let (rc, log) = kanonic(&["dispute", "--posts", dir, "--operator", dir, "--force-trench", "1", "--transcript", &trench]);
@@ -334,7 +334,7 @@ fn a_decision_prefix_is_disputed_before_the_score_is_published() {
     // The tree game opens ON THE PREFIX (1 of 2 trenches posted); the defender replays the claim's input, so it owes a
     // reveal it cannot produce from a forged root — the same outcome as a forged last post (embedder's deadline).
     assert!(
-        rc == 3
+        rc == 5
             && log.contains("posts: 1 of 2")
             && log.contains("DIVERGENCE Ops { post: 1 }")
             && log.contains("opened at a decision trench")
@@ -394,7 +394,7 @@ fn a_transcript_is_bounded_by_the_size_the_game_derives() {
     drop(f);
     let (rc, log) = kanonic(&["verify", "--posts", dir, "--transcript", &big.display().to_string()]);
     assert!(
-        rc == 2 && log.contains(&format!("the game derives {}", derived)) && log.contains("Refused before reading the rest"),
+        rc == 4 && log.contains(&format!("the game derives {}", derived)) && log.contains("Refused before reading the rest"),
         "the file's length is compared with the size the game DERIVES ({derived}), not with a constant: rc {rc}, {log}"
     );
     assert!(!log.contains("verifier: holds"), "and NO model was loaded: {log}");

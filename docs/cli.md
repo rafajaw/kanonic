@@ -8,12 +8,29 @@ Two binaries over one library (`crates/kanonic-cli`), one subcommand per role:
   ruled by the code `kanonic verify` runs.
 
 Each subcommand's own usage, flags and exit codes are in the comment at the top of its file under
-`crates/kanonic-cli/src/cmd/`. This page says what is common to them: how arguments are read, which flags make a run
-lie on purpose, which flags route or report a run, which environment switches exist, and which files an operator keeps.
+`crates/kanonic-cli/src/cmd/`. This page says what is common to them: the exit codes, how arguments are read, which
+flags make a run lie on purpose, which flags route or report a run, which environment switches exist, and which files
+an operator keeps.
+
+**One exit table for every command** (`kanonic`, `kanonic-tools`, `kanonic-gpu-check`; each uses the rows that apply):
+
+| exit | meaning | nothing was decided? |
+|---|---|---|
+| 0 | the claim stands against this check: Refuted, no divergence, the tokens match, nothing to dispute, the card qualifies; or the command did its job | no: this is the result |
+| 1 | the check finds the claim false: Fraud, a divergence, a token mismatch; the card does not qualify | no: this is the result |
+| 2 | **refused**: the call is wrong. Usage; a flag or its value; a combination the command does not take; an input of the job (posts, transcript, token list, start state, accepted starts, expected request) that is missing, unreadable or not acceptable | yes: fix the call |
+| 3 | **this machine failed**: the model (its directory, commitment or weights) could not be loaded, fetched or checked; a device (its PTX, test vectors or card) could not be opened or qualified; memory; an output could not be written; evidence could not be built | yes: run it again, elsewhere if need be. For `verify`, COULD NOT RULE |
+| 4 | **void** (`verify`, `dispute`): the transcript or the evidence does not count. Never a ruling: the move stays owed | no: the move is still owed |
+| 5 | **no valid reveal** (`dispute`): the defender cannot reveal from the operator's data | yes: the request stays open; the claim loses only if the embedder's deadline passes with no valid reveal |
+| 101 | a panic: a defect, or a failure no row covers (a `config.json` the loader refuses, below) | yes |
+
+A process the operating system kills (out of memory) has no exit code of its own: nothing was decided. The machine's
+own tools in `kanonic-tools` (`fixture`, `lutgen`, `dump`, `layer`, `stream`) run on their operator's own files: one
+of those files that fails (the model, an input, an output) stops them with a panic (101), not with 3.
 
 **No command has a default model, input or output, and none edits a file it reads.** Every command that runs
 the machine names it: `--model DIR`, its commitment `--commitment FILE`, and the root you trust `--model-root HEX`
-(the commitment's root must equal it, else exit 2). `claim` names its token file, the requester's nonce, its posts'
+(the commitment's root must equal it, else exit 3). `claim` names its token file, the requester's nonce, its posts'
 folder and its length, and every field of the request: the cadence `--state-commit-interval K` and the bound
 `--max-output-tokens m`, in the decoding mode the sampler's `--temp τ` and `--top-p p`, and in a decision claim `--temp τ`
 and `--state-commit-interval K` (none has a default). A verifier's accepted starts are a file it writes itself (`--accepted-starts FILE`), and
@@ -69,7 +86,7 @@ Every argument is a `--name value` pair (after the subcommand's positional argum
   transcript, a kept trench, a snapshot, a start state, the start-root set given to `challenge`, `dispute` or `verify`,
   or a weight source's file belongs is refused by name, never opened (opening a pipe waits for a writer forever). Your
   own inputs are read as given: `claim --tokens`, and the model you name (SECURITY_CONSIDERATIONS.md §1.1).
-- **Weights that do not load are a refusal, not a crash.** `verify` loads its piece through `kanonic-api`: weights
+- **Weights that do not load are this machine's failure, not a crash.** `verify` loads its piece through `kanonic-api`: weights
   outside the load bound, weight files that do not parse, or fetched files that do not match the trusted root are
   "could not rule" (exit 3), never a panic. A `config.json` the loader refuses, in your own model directory or the
   pinned model's own, is not covered: `verify`, `challenge` and `check-tokens` stop on it with a panic (exit 101)
@@ -85,7 +102,7 @@ engine's interface, no card) or `--gpu FILE.ptx` (a CUDA card running the PTX bu
   `<set>_vectors.bin`). The binary carries their BLAKE3 digests: a missing, short or altered file, a kernel the PTX
   lacks, or one value that differs refuses the card (`docs/limits.md`).
 - `claim`, `stream layer`, `stream head`, `challenge` and `check-tokens` stop (exit 2) on `--gpu FILE.ptx` with no
-  `--gpu-test-vectors`. `challenge` and `check-tokens` also stop (exit 2) on a card that does not open: a replay or
+  `--gpu-test-vectors`. They also stop (exit 3) on a card that does not open or qualify: a replay or
   a check that fell back to the CPU would be read, and timed, as the card's. `verify` says why the card did not open
   and rules on the CPU. `--gpu-test-vectors` with `--gpu host`, or with no `--gpu`, is refused (exit 2). `dispute`
   takes no device.

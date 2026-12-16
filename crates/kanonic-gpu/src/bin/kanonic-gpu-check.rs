@@ -28,8 +28,10 @@
 //!          K3Q_GPU_LIFETIME=1 the driver's return code of each creation and destruction is on stderr
 //!   exit 0  every output equals the machine's (and the benchmarks ran)
 //!   exit 1  an output differs
-//!   exit 2  the driver, the device, the PTX or a vector file is unusable, an argument is not one of the above, or a
-//!           family that was asked for checked nothing (never a verdict)
+//!   exit 2  refused: an argument is not one of the above, or a combination or precondition is not met (never a
+//!           verdict)
+//!   exit 3  this machine could not run it: the driver, the device, the PTX or a vector file is unusable, or a family
+//!           that was asked for checked nothing (never a verdict)
 //! ```
 //!
 //! Each family flag takes the file `tests/exact.rs` writes for it: `--vectors exact_vectors.bin`, `--mid
@@ -50,8 +52,15 @@ fn k1c_grid(rows: usize, t: usize) -> u32 {
     (rows.div_ceil(32) * t.div_ceil(32)) as u32
 }
 
+/// This machine could not run the check: the driver, the card, the PTX or a vector file (exit 3, never a verdict).
 fn die(what: String) -> ! {
     eprintln!("GPU_CHECK_UNUSABLE: {what}");
+    std::process::exit(3)
+}
+
+/// The call is wrong: an argument, a combination this tool does not take, or a precondition of the run (exit 2).
+fn refuse(what: String) -> ! {
+    eprintln!("GPU_CHECK_REFUSED: {what}");
     std::process::exit(2)
 }
 
@@ -91,7 +100,7 @@ fn checked_something(family: &str, checked: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The AF1-store vectors of `flag`, parsed, or exit 2 naming the flag and the file.
+/// The AF1-store vectors of `flag`, parsed, or exit 3 naming the flag and the file.
 fn af1_batches(flag: &str, path: &str) -> Vec<Af1Batch> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| die(format!("{path}: {e}")));
     read_af1b(&bytes).unwrap_or_else(|e| die(format!("{flag} {path}: not the AF1 store's vectors: {e}")))
@@ -102,9 +111,9 @@ fn af1_batches(flag: &str, path: &str) -> Vec<Af1Batch> {
 /// verdict on the kernels: the corpus, the PTX, the driver, a device failure, a coverage other than the pinned one.
 fn qualify_card(a: &[String], ptx_path: &str, dir: &str, wrong: Option<String>) -> ! {
     if let Some(other) = a.iter().find(|x| x.starts_with("--") && !["--ptx", "--qualify", "--wrong-readback"].contains(&x.as_str())) {
-        die(format!("--qualify runs alone: {other} is another run's"));
+        refuse(format!("--qualify runs alone: {other} is another run's"));
     }
-    let wrong = wrong.map(|n| n.parse::<u64>().unwrap_or_else(|_| die(format!("--wrong-readback {n}: a readback's number, counted from 1"))));
+    let wrong = wrong.map(|n| n.parse::<u64>().unwrap_or_else(|_| refuse(format!("--wrong-readback {n}: a readback's number, counted from 1"))));
     let ptx = std::fs::read_to_string(ptx_path).unwrap_or_else(|e| die(format!("{ptx_path}: {e}")));
     match kanonic_gpu::qualify::check_ptx(&ptx, std::path::Path::new(dir), wrong) {
         Ok(q) => {
@@ -133,10 +142,10 @@ fn qualify_card(a: &[String], ptx_path: &str, dir: &str, wrong: Option<String>) 
 fn fp64_lifetime(a: &[String], ptx_path: &str, dir: &str) -> ! {
     use kanonic_machine::model::MatmulBackend;
     if let Some(other) = a.iter().find(|x| x.starts_with("--") && !["--ptx", "--fp64-lifetime"].contains(&x.as_str())) {
-        die(format!("--fp64-lifetime runs alone: {other} is another run's"));
+        refuse(format!("--fp64-lifetime runs alone: {other} is another run's"));
     }
     if !std::env::var_os("K3Q_GPU_FP64").is_some_and(|v| v == "1") {
-        die("--fp64-lifetime needs K3Q_GPU_FP64=1: the route it exercises is opt-in".into());
+        refuse("--fp64-lifetime needs K3Q_GPU_FP64=1: the route it exercises is opt-in".into());
     }
     let ptx = std::fs::read_to_string(ptx_path).unwrap_or_else(|e| die(format!("{ptx_path}: {e}")));
     // One product inside the route's exactness bound: 15-bit weights, 21-bit activations, 256 columns.
@@ -202,9 +211,9 @@ fn fp64_lifetime(a: &[String], ptx_path: &str, dir: &str) -> ! {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    known_arguments(&a).unwrap_or_else(|e| die(format!("{e}; usage: --ptx FILE --vectors FILE [--mid|--kda|--af1b|--norm|--dense|--af1m|--densem FILE] [--bench]")));
+    known_arguments(&a).unwrap_or_else(|e| refuse(format!("{e}; usage: --ptx FILE --vectors FILE [--mid|--kda|--af1b|--norm|--dense|--af1m|--densem FILE] [--bench]")));
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
-    let ptx_path = get("--ptx").unwrap_or_else(|| die("usage: --ptx FILE --vectors FILE [--bench]".into()));
+    let ptx_path = get("--ptx").unwrap_or_else(|| refuse("usage: --ptx FILE --vectors FILE [--bench]".into()));
     if let Some(dir) = get("--qualify") {
         qualify_card(&a, &ptx_path, &dir, get("--wrong-readback"));
     }
@@ -212,9 +221,9 @@ fn main() {
         fp64_lifetime(&a, &ptx_path, &dir);
     }
     if get("--wrong-readback").is_some() {
-        die("--wrong-readback goes with --qualify DIR".into());
+        refuse("--wrong-readback goes with --qualify DIR".into());
     }
-    let vec_path = get("--vectors").unwrap_or_else(|| die("usage: --ptx FILE --vectors FILE [--bench]".into()));
+    let vec_path = get("--vectors").unwrap_or_else(|| refuse("usage: --ptx FILE --vectors FILE [--bench]".into()));
     let bench = a.iter().any(|x| x == "--bench");
     // The files this can judge without a device are judged before one is opened: a wrong file is the file's fault.
     let records = read(&std::fs::read(&vec_path).unwrap_or_else(|e| die(format!("{vec_path}: {e}"))))

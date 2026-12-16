@@ -6,7 +6,12 @@
 //! model root, the node count, then each weight file's 1 MiB nodes), from the same pass that hashes the files. A referee that keeps no
 //! weights loads it once beside `commit.json` and checks every byte it fetches against it.
 //!
-//! Usage: kanonic model-root <checkpoint-dir> [--out <commit.json>] [--nodes <merkle-nodes.bin>]
+//! ```text
+//! kanonic model-root <checkpoint-dir> [--out <commit.json>] [--nodes <merkle-nodes.bin>]
+//!   exit 0  the roots are printed (and written)
+//!   exit 2  refused: the usage, or the checkpoint directory cannot be read
+//!   exit 3  this machine failed: an output file could not be written
+//! ```
 
 use std::fs;
 use std::path::PathBuf;
@@ -25,7 +30,10 @@ pub fn main() {
     let (out, nodes_out) = (a.get("out").map(PathBuf::from), a.get("nodes").map(PathBuf::from));
 
     let t0 = std::time::Instant::now();
-    let (commitment, nodes) = commit_checkpoint_with_nodes(&dir).expect("commit checkpoint");
+    let (commitment, nodes) = commit_checkpoint_with_nodes(&dir).unwrap_or_else(|e| {
+        eprintln!("kanonic model-root: {}: {e}", dir.display());
+        std::process::exit(2)
+    });
     for file in &commitment.files {
         println!(
             "{}  {}  ({} bytes, {:.1}s)",
@@ -42,11 +50,17 @@ pub fn main() {
     );
 
     if let Some(out) = out {
-        fs::write(&out, serde_json::to_string_pretty(&commitment.to_json()).unwrap()).expect("write roots");
+        fs::write(&out, serde_json::to_string_pretty(&commitment.to_json()).unwrap()).unwrap_or_else(|e| {
+            eprintln!("kanonic model-root: --out {}: {e}", out.display());
+            std::process::exit(3)
+        });
         println!("wrote {}", out.display());
     }
     if let Some(path) = nodes_out {
-        fs::write(&path, &nodes).expect("write the Merkle nodes file");
+        fs::write(&path, &nodes).unwrap_or_else(|e| {
+            eprintln!("kanonic model-root: --nodes {}: {e}", path.display());
+            std::process::exit(3)
+        });
         println!("wrote {} ({} bytes)", path.display(), nodes.len());
     }
 }
