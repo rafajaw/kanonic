@@ -277,6 +277,8 @@ pub enum PostsReplayError {
     Trench,
     /// The request's cadence is outside `1 ..= 1024`: a request no one admitted.
     Cadence,
+    /// A sampled draw falls past the 32-bit block counter (spec §7): a claim past `2^32` passes.
+    Counter,
 }
 
 /// What a replay keeps of the first trench it disagrees with: what the game's challenger plays from
@@ -339,7 +341,7 @@ pub fn replay_posts_kept(model: &Model, request: &InferenceRequest, posts: &[Tre
                 let p = (base + i) as u64;
                 if p + 1 >= input && p + 1 < n && first_token.is_none() {
                     // The request-local pass index is the sampler's counter (spec §7.2).
-                    let ours = sample(&logits[i], &params, &seed, p, &model.luts, &mut sites).token;
+                    let ours = sample(&logits[i], &params, &seed, p, &model.luts, &mut sites).map_err(|_| PostsReplayError::Counter)?.token;
                     if ours != tokens[(p + 1) as usize] {
                         first_token = Some((p, tokens[(p + 1) as usize], ours));
                     }
@@ -457,11 +459,11 @@ pub fn check_tokens(model: &Model, request: &InferenceRequest, output: &[usize],
         // its Sites merged and it is compared, up to the first that differs: the verdict and the Sites are the serial
         // loop's (`Sites::merge` is order-free).
         let luts = &model.luts;
-        let drawn: Vec<(usize, usize, Sites)> = kanonic_load::par::par_chunks_min(logits.len(), 1, |rg| {
+        let drawn: Vec<(usize, Result<usize, kanonic_machine::sampler::DrawPastCounter>, Sites)> = kanonic_load::par::par_chunks_min(logits.len(), 1, |rg| {
             rg.filter(|&i| base + i + 1 >= input)
                 .map(|i| {
                     let mut s = Sites::new();
-                    let ours = sample(&logits[i], &params, &seed, (base + i) as u64, luts, &mut s).token;
+                    let ours = sample(&logits[i], &params, &seed, (base + i) as u64, luts, &mut s).map(|d| d.token);
                     (base + i, ours, s)
                 })
                 .collect::<Vec<_>>()
@@ -470,6 +472,7 @@ pub fn check_tokens(model: &Model, request: &InferenceRequest, output: &[usize],
         .flatten()
         .collect();
         for (p, ours, s) in drawn {
+            let ours = ours.map_err(|_| PostsReplayError::Counter)?;
             checked += 1;
             sites.merge(s);
             if ours != tokens[p + 1] {

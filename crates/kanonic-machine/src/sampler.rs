@@ -159,12 +159,24 @@ pub fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64
     out
 }
 
+/// **A sampled draw past the 32-bit block counter** (spec §7): a draw at request-local pass `t ≥ 2^32`, where the
+/// machine draws no token. The core does not cap a request's length; the embedder caps the context
+/// (SECURITY_CONSIDERATIONS.md, duty 1), and a request that long reaches this as an error by name, never a panic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DrawPastCounter(pub u64);
+
+impl std::fmt::Display for DrawPastCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a sampled draw at pass {}: past the 32-bit block counter (spec §7)", self.0)
+    }
+}
+
 /// The §7 draw for `(seed, t)`: the first eight keystream bytes of block `t` under the sampler seed,
-/// little-endian. `t` must fit the 32-bit block counter.
-pub(crate) fn draw_u64(sigma: &[u8; 32], t: u64) -> u64 {
-    let counter = u32::try_from(t).expect("spec §7: the block counter is 32-bit; t must be < 2^32");
+/// little-endian. `t` past the 32-bit block counter is [`DrawPastCounter`].
+pub(crate) fn draw_u64(sigma: &[u8; 32], t: u64) -> Result<u64, DrawPastCounter> {
+    let counter = u32::try_from(t).map_err(|_| DrawPastCounter(t))?;
     let block = chacha20_block(sigma, &[0u8; 12], counter);
-    u64::from_le_bytes(block[..8].try_into().unwrap())
+    Ok(u64::from_le_bytes(block[..8].try_into().unwrap()))
 }
 
 /// The total order §7 pins: `ê` descending, index ascending. Returns the
@@ -230,7 +242,8 @@ pub struct Draw {
     pub r: u64,
 }
 
-/// Spec §7, end to end, on Q9.6 logits.
+/// Spec §7, end to end, on Q9.6 logits. A sampled draw at a pass past the 32-bit block counter is
+/// [`DrawPastCounter`]; a greedy draw reads no counter.
 pub fn sample(
     logits: &[i64],
     params: &SamplerParams,
@@ -238,7 +251,7 @@ pub fn sample(
     t: u64,
     luts: &Luts,
     sites: &mut Sites,
-) -> Draw {
+) -> Result<Draw, DrawPastCounter> {
     assert!(logits.len() >= 2, "a vocabulary of one has no runner-up");
     params.validate().expect("sampler parameters were not validated by the caller");
     let argmax = crate::model::argmax(logits);
@@ -248,7 +261,7 @@ pub fn sample(
         let mut idx: Vec<usize> = (0..logits.len()).collect();
         idx.sort_by(|&a, &b| logits[b].cmp(&logits[a]).then(a.cmp(&b)));
         debug_assert_eq!(idx[0], argmax);
-        return Draw {
+        return Ok(Draw {
             token: argmax,
             greedy: true,
             argmax,
@@ -259,13 +272,13 @@ pub fn sample(
             theta: 0,
             u: 0,
             r: 0,
-        };
+        });
     }
+    let u = draw_u64(sigma, t)?;
     let ehat = compute_sampled_numerators(logits, params, luts, sites);
-    let u = draw_u64(sigma, t);
     let s = draw_from_numerators(&ehat, params.top_p_q16, u);
     let runner_up = *s.order.iter().find(|&&i| i != s.token).expect("two entries");
-    Draw { token: s.token, greedy: false, argmax, runner_up, kept: s.kept, d: s.d, d_kept: s.d_kept, theta: s.theta, u, r: s.r }
+    Ok(Draw { token: s.token, greedy: false, argmax, runner_up, kept: s.kept, d: s.d, d_kept: s.d_kept, theta: s.theta, u, r: s.r })
 }
 
 /// **§7.2 steps 1–2: the numerators of a sampled draw** — the Q9.6 logits scaled by the inverse temperature,
@@ -307,6 +320,25 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// **A sampled draw past the 32-bit block counter is an error by name, never a panic** (spec §7): the last pass
+    /// below `2^32` draws; `2^32` and `u64::MAX` are [`DrawPastCounter`]; a greedy draw reads no counter and draws at
+    /// any pass.
+    #[test]
+    fn a_sampled_draw_past_the_block_counter_is_an_error_by_name() {
+        let luts = crate::lut::Luts::from_spec();
+        let logits: Vec<i64> = (0..8).map(|i| 64 * i).collect();
+        let sampled = SamplerParams::from_request(4096, 60000).expect("τ = 1, top-p below 1");
+        let sigma = [7u8; 32];
+        let last = (1u64 << 32) - 1;
+        assert!(draw_u64(&sigma, last).is_ok(), "the last pass below 2^32 draws");
+        assert!(sample(&logits, &sampled, &sigma, last, &luts, &mut Sites::new()).is_ok_and(|d| !d.greedy), "the last pass below 2^32, sampled");
+        for t in [1u64 << 32, u64::MAX] {
+            assert_eq!(draw_u64(&sigma, t), Err(DrawPastCounter(t)), "draw_u64 at {t}");
+            assert_eq!(sample(&logits, &sampled, &sigma, t, &luts, &mut Sites::new()).err(), Some(DrawPastCounter(t)), "a sampled draw at {t}");
+            assert!(sample(&logits, &SamplerParams::GREEDY, &sigma, t, &luts, &mut Sites::new()).is_ok_and(|d| d.greedy), "a greedy draw at {t}");
+        }
     }
 
     /// RFC 8439 §2.3.2's inputs. The pinned keystreams were produced by
@@ -444,7 +476,7 @@ mod tests {
                         let ehat = compute_sampled_numerators(&logits, &params, &luts, &mut Sites::new());
                         assert_eq!(f[7], format!("L:{}", ehat.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(",")), "line {}: ê", ln + 1);
                     }
-                    let draw = sample(&logits, &params, &sigma, t, &luts, &mut Sites::new());
+                    let draw = sample(&logits, &params, &sigma, t, &luts, &mut Sites::new()).expect("a vector's pass is below 2^32");
                     assert_eq!(draw.token.to_string(), f[8], "line {}: the token", ln + 1);
                     n_t += 1;
                     continue;
@@ -458,7 +490,7 @@ mod tests {
                 "V" => {
                     let sigma: [u8; 32] = core::array::from_fn(|i| u8::from_str_radix(&f[1][2 * i..2 * i + 2], 16).unwrap());
                     let t: u64 = f[2].parse().unwrap();
-                    let u = draw_u64(&sigma, t);
+                    let u = draw_u64(&sigma, t).expect("a vector's pass is below 2^32");
                     assert_eq!(u.to_string(), f[5], "line {}: u", ln + 1);
                     n_v += 1;
                     (u, f[3].parse::<u64>().unwrap(), parse_e(f[4]), &f[6..])

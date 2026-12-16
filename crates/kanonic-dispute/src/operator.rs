@@ -207,7 +207,7 @@ pub enum ClaimEvent<'a> {
 /// Why a claim was not run.
 #[derive(Debug)]
 pub enum ClaimError {
-    /// The request's sampler fields do not make a sampler.
+    /// The request's sampler fields do not make a sampler, or a sampled draw falls past the 32-bit block counter.
     Sampler(String),
     /// The request has no wire encoding (a token list past the wire's bound).
     Wire(crate::wire::WireError),
@@ -435,7 +435,7 @@ pub fn run_token_claim_with(
                 if i + 1 == prompt_len && i + 1 < end {
                     let logits = p.last_logits.as_ref().expect("the last prompt pass's logits");
                     let t_s = Instant::now();
-                    let draw = sample(logits, &params, &seed, i as u64, &model.luts, &mut sites);
+                    let draw = sample(logits, &params, &seed, i as u64, &model.luts, &mut sites).map_err(|e| ClaimError::Sampler(e.to_string()))?;
                     sample_d += t_s.elapsed();
                     let next = draw.token;
                     if !draw.greedy && draw.token != draw.argmax {
@@ -525,7 +525,7 @@ pub fn run_token_claim_with(
                         let mut scratch = sites.clone();
                         let mut a = 0usize;
                         for (k, &d) in props.iter().enumerate() {
-                            if sample(&logits[k], &params, &seed, (i + k) as u64, &model.luts, &mut scratch).token != d {
+                            if sample(&logits[k], &params, &seed, (i + k) as u64, &model.luts, &mut scratch).map_err(|e| ClaimError::Sampler(e.to_string()))?.token != d {
                                 break;
                             }
                             a += 1;
@@ -597,7 +597,7 @@ pub fn run_token_claim_with(
             }
             if i + 1 < end && i + 1 >= prompt_len {
                 let t_s = Instant::now();
-                let draw = sample(&d.logits[r], &params, &seed, i as u64, &model.luts, &mut sites);
+                let draw = sample(&d.logits[r], &params, &seed, i as u64, &model.luts, &mut sites).map_err(|e| ClaimError::Sampler(e.to_string()))?;
                 sample_d += t_s.elapsed();
                 if !last {
                     assert_eq!(draw.token, d.toks[r + 1], "a kept proposal is the machine's own draw");
@@ -746,7 +746,7 @@ pub fn run_token_claim_with(
         if i + 1 < end && i + 1 >= prompt_len {
             let t_s = Instant::now();
             // The counter is the request-local pass index, whatever the start (spec §7.2).
-            let draw = sample(&logits, &params, &seed, i as u64, &model.luts, &mut sites);
+            let draw = sample(&logits, &params, &seed, i as u64, &model.luts, &mut sites).map_err(|e| ClaimError::Sampler(e.to_string()))?;
             sample_d += t_s.elapsed();
             let mut next = draw.token;
             if let Some(Seed::Token(p)) = &seed_lie {

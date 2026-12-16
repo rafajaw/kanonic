@@ -65,7 +65,7 @@ pub(crate) fn run(model: &Model, start: State, forced: Option<&[usize]>, k: u64,
             // The request-local pass index is the sampler's counter (spec §7.2).
             tokens.push(match forced {
                 Some(f) => f[i + 1],
-                None => sample(&logits, &params, &seed, i as u64, &model.luts, &mut sites).token,
+                None => sample(&logits, &params, &seed, i as u64, &model.luts, &mut sites).expect("a harness pass is below 2^32").token,
             });
         }
         states.push(st.clone());

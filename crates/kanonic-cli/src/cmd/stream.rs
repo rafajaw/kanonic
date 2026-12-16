@@ -452,13 +452,13 @@ pub fn main() {
                     // parallel, each with its own Sites, merged in position order (`Sites::merge` is order-free).
                     let ds: Vec<(usize, Sites)> = if chunk == 1 {
                         let mut ss = Sites::new();
-                        let d = sample(&lgs[0], params, &DRAW_SIGMA, base as u64, luts, &mut ss).token;
+                        let d = sample(&lgs[0], params, &DRAW_SIGMA, base as u64, luts, &mut ss).expect("a stream's position is below 2^32").token;
                         vec![(d, ss)]
                     } else {
                         kanonic_load::par::par_chunks_min(len, 1, |rg| {
                             rg.map(|i| {
                                 let mut ss = Sites::new();
-                                (sample(&lgs[i], params, &DRAW_SIGMA, (base + i) as u64, luts, &mut ss).token, ss)
+                                (sample(&lgs[i], params, &DRAW_SIGMA, (base + i) as u64, luts, &mut ss).expect("a stream's position is below 2^32").token, ss)
                             })
                             .collect::<Vec<_>>()
                         })

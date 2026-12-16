@@ -53,12 +53,12 @@ mod tests {
         let mut non_greedy = 0;
         for (i, &tok) in toks[..12].iter().enumerate() {
             let logits = model.step(&mut state, tok, &mut sites);
-            let g = sample(&logits, &SamplerParams::GREEDY, &sigma, i as u64, &luts, &mut sites);
+            let g = sample(&logits, &SamplerParams::GREEDY, &sigma, i as u64, &luts, &mut sites).expect("greedy reads no counter");
             assert!(g.greedy);
             assert_eq!(g.token, argmax(&logits), "greedy must be the normative argmax at {i}");
             assert_ne!(g.runner_up, g.token);
 
-            let d = sample(&logits, &params, &sigma, i as u64, &luts, &mut sites);
+            let d = sample(&logits, &params, &sigma, i as u64, &luts, &mut sites).expect("a gate pass is below 2^32");
             assert!(!d.greedy);
             assert!(d.kept >= 1 && d.kept <= logits.len());
             assert!(d.d_kept >= d.theta, "the kept sum reaches θ");
@@ -82,7 +82,7 @@ mod tests {
             }
             // Another counter, same logits: a different block, hence
             // (almost surely) a different u — the property s2 removes.
-            let d2 = sample(&logits, &params, &sigma, i as u64 + 1000, &luts, &mut sites);
+            let d2 = sample(&logits, &params, &sigma, i as u64 + 1000, &luts, &mut sites).expect("a gate pass is below 2^32");
             assert_ne!(d2.u, d.u, "the counter must change the draw");
         }
         println!("P5 (unit twin): {non_greedy}/12 draws at τ=1, p=0.9 left the argmax");

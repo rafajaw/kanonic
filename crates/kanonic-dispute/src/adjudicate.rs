@@ -342,7 +342,8 @@ pub(crate) fn adjudicate_token(
         let logits = model.head_one(0, p, &values[0], &values[1..], &mut sites);
         let params = request.sampler_params().map_err(|_| Invalid::Inputs("the request's sampler fields"))?;
         // The request-local pass index is the sampler's counter (spec §7.2).
-        let draw = sample(&logits, &params, &request.sampler_seed(), p, &model.luts, &mut sites);
+        // A sampled draw past the 32-bit block counter is outside the machine (spec §7): void, never a ruling.
+        let draw = sample(&logits, &params, &request.sampler_seed(), p, &model.luts, &mut sites).map_err(|e| Invalid::OutOfDomain(e.to_string()))?;
         Ok(verdict(draw.token == ctx.tokens[(p + 1) as usize], "token"))
     })
 }
