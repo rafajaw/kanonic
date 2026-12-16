@@ -886,6 +886,51 @@ mod tests {
         eprintln!("{n} bad evidences and the wrong previous position are void, each by its own refusal");
     }
 
+    /// **A pre-state's convolution window base outside the AF1 range [−47, 17] is void, before any arithmetic**
+    /// (spec §2.5, §8.7): a previous trench posted with ONE stored base changed and everything else its own, and the
+    /// evidence built against that root, so the pre-state authenticates. Each of the nine windows: −100 (the others
+    /// honest), the range's neighbours −48 and 18 and the i32 extremes are `PreState`; the endpoints −47 and 17 pass
+    /// the check and the rule rules.
+    #[test]
+    fn a_pre_state_window_base_outside_the_af1_range_is_void() {
+        let model = load_model_rooted();
+        let k = 4u64;
+        let r = run(&model, model.new_state(), None, k, PROMPT, &|_, _| {});
+        let (posts, tokens) = (r.posts.clone(), r.tokens.clone());
+        let s = side(&model, &r, k, 2);
+        let c = ctx(&r, &tokens, 0, &s.passes, &posts, 2, k);
+        let pv = prev_of(&r, k, &s.passes);
+        let l = 1usize;
+        let start = &r.states[s.passes.start as usize];
+        assert!(matches!(start.layers[l], kanonic_machine::state::LayerState::Kda(_)), "the premise: layer {l} is a KDA layer");
+        let d = descend_to(&s.shape, posts[1].ops_root, &data(&s), Node::Mid(1, l as u32));
+        let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
+        let prev_shape = Shape { passes: k, ..s.shape };
+        let (mut failures, mut cases) = (Vec::new(), 0);
+        for w in 0..9 {
+            for base in [-100, -48, 18, i32::MIN, i32::MAX, -47, 17] {
+                let mut crafted = start.clone();
+                let kanonic_machine::state::LayerState::Kda(kda) = &mut crafted.layers[l] else { unreachable!() };
+                kda.conv_mut()[w % 3][w / 3].e = base;
+                let mut roots = pv.roots.clone();
+                roots[l] = crate::state_tree::layer_state_root_checked(&crafted.layers[l]).expect("canonical values");
+                let prev = TrenchData { traces: &pv.traces, position: pv.position, layer_roots: &roots };
+                let root = prev_shape.digest(&prev, Node::Ops);
+                let c2 = TrenchCtx { start_state_root: c.start_state_root, start_position: c.start_position, passes: c.passes.clone(), tokens: c.tokens, prev: Some((root, k)) };
+                let own = OwnTrench { data: data(&s), values: &r.values[s.passes.start as usize..s.passes.end as usize], start: &crafted, prev };
+                let ev = evidence_for(&c2, &s.shape, &own, d.known(), node);
+                let got = adjudicate(&model, &c2, &s.shape, d.known(), node, digest, &ev);
+                // Legal by spec §2.5's numbers (exponents −40 … 24, the base 7 below), not by the predicate under test.
+                match (&got, (-47..=17).contains(&base)) {
+                    (Err(Invalid::PreState(_)), false) | (Ok(_), true) => {}
+                    _ => failures.push(format!("window {w}, base {base}: {got:?}")),
+                }
+                cases += 1;
+            }
+        }
+        assert!(failures.is_empty(), "{} of {cases}:\n  {}", failures.len(), failures.join("\n  "));
+    }
+
     /// The domain (spec §8.7, §11): an operator commits a trench in which ONE vector is far outside the residual's
     /// 32-bit range (`m_l`, and apart `v_l`), in a tree that is otherwise its own: every value `2^50`, or the wrapping
     /// vector (four `i64::MIN`, the rest `2^44`, whose Σx² would wrap u128 to a small sum in a release build and RULE).

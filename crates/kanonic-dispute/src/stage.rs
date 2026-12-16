@@ -75,6 +75,11 @@ pub(crate) fn layer_from_pre(model: &Model, l: usize, pre: &LayerPre, pos: u64) 
             if s.len() != heads || s.iter().any(|h| h.len() != hd * hd) || conv.len() != CONV_LEAVES {
                 return Err("KDA leaf shapes");
             }
+            // The AF1 domain (spec §2.5, §11): every window is an AF1 store, whose base is in [−47, 17]. A base outside it
+            // is no value any run writes: void, before the convolution's grid, spread and product arithmetic sees it.
+            if conv.iter().any(|(_, e)| !kanonic_machine::ops::is_af1_base_in_domain(*e)) {
+                return Err("a convolution window's base is outside the AF1 range [−47, 17]");
+            }
             let mut k = KdaLayerState::new(heads, hd);
             *k.s_mut() = s.concat();
             for pos_ in 0..3 {

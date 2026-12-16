@@ -30,7 +30,7 @@
 //!
 //! This module reads no file: the CLI reads the user's own file of accepted starts (`--accepted-starts FILE`).
 
-use kanonic_machine::ops::{dsa_key_in_domain, kf19_is_canonical, AF1_BASE_OFFSET, AF1_E_MAX, AF1_E_MIN};
+use kanonic_machine::ops::{dsa_key_in_domain, is_af1_base_in_domain, kf19_is_canonical};
 use kanonic_machine::state::{LayerState, State, StateDims};
 use std::collections::BTreeMap;
 
@@ -85,7 +85,6 @@ pub fn check_start_state(state: &State, dims: &StateDims) -> Result<(), StartSta
     if state.layers.len() != dims.layer_is_kda.len() {
         return Err(StartStateError::Layers { expected: dims.layer_is_kda.len(), got: state.layers.len() });
     }
-    let (b_min, b_max) = (AF1_E_MIN - AF1_BASE_OFFSET, AF1_E_MAX - AF1_BASE_OFFSET);
     for (layer, (l, &kda)) in state.layers.iter().zip(&dims.layer_is_kda).enumerate() {
         match l {
             LayerState::Kda(k) if kda => {
@@ -97,7 +96,7 @@ pub fn check_start_state(state: &State, dims: &StateDims) -> Result<(), StartSta
                     if w.vals.len() != width {
                         return Err(StartStateError::Width { layer, part: "convolution window" });
                     }
-                    if !(b_min..=b_max).contains(&w.e) {
+                    if !is_af1_base_in_domain(w.e) {
                         return Err(StartStateError::WindowBase { layer, base: w.e });
                     }
                     if w.vals.iter().any(|&v| !kf19_is_canonical(v)) {

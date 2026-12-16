@@ -35,6 +35,13 @@ pub const AF1_BASE_OFFSET: i32 = 7;
 /// are different numbers; `Af1.e` holds the base.
 pub const AF1_ZERO_BASE: i32 = AF1_ZERO_E - AF1_BASE_OFFSET;
 
+/// **An AF1 store's base is in [−47, 17]**: its exponent is clamped to [[`AF1_E_MIN`], [`AF1_E_MAX`]] (spec §2.5) and
+/// the base sits [`AF1_BASE_OFFSET`] below it. A stored vector (a convolution window) whose base is outside that range
+/// is no value any run writes.
+pub fn is_af1_base_in_domain(base: i32) -> bool {
+    (AF1_E_MIN - AF1_BASE_OFFSET..=AF1_E_MAX - AF1_BASE_OFFSET).contains(&base)
+}
+
 /// ceil(log2(m)) for m > 0.
 fn ceil_log2_u128(m: u128) -> i32 {
     let bl = 128 - m.leading_zeros() as i32;
@@ -1500,8 +1507,9 @@ pub fn conv4_silu_exact(
                 let s = (ent.e - e_min) as u32;
                 assert!(s < 80, "conv4: window exponent spread out of range");
                 let x = (ent.vals[j] as i128) << s;
-                // Checked in every build (a pre-state's window bases are a party's); the C header's
-                // k3q_mul128_i32 flags the same overflow, so a GPU run hands the rule to the CPU, which voids.
+                // Checked in every build: an internal invariant. A referee's pre-state has its window bases in
+                // [−47, 17] (refused outside it when read), so the spread is at most 64 and no product leaves 128
+                // bits; the C header's k3q_mul128_i32 flags the same overflow.
                 acc = acc.checked_add(x.checked_mul(taps.q[j * 4 + t] as i128).expect("conv4: a tap product leaves 128 bits")).expect("conv4: the sum leaves 128 bits");
             }
             let q69 = regrid_i128_sat(acc, g, -9);
@@ -1510,8 +1518,9 @@ pub fn conv4_silu_exact(
                 lut_ctr += 1;
             }
             let sig = luts.sig(q69c as i16) as i128; // Q1.15
-            // Exact for an honest window: KF19 values < 2^22, spread ≤ 64 (bases in [−47, 17]) ⇒ acc ≤ 2^103, acc·σ ≤ 2^118.
-            // A party's window may spread to 79 (the assertion above): checked, so it voids in every build.
+            // Exact for every window a run writes: KF19 values < 2^22, spread ≤ 64 (bases in [−47, 17]) ⇒
+            // acc ≤ 2^103, acc·σ ≤ 2^118. A referee's pre-state is refused outside those bases when it is read: the
+            // check guards the invariant in every build.
             acc.checked_mul(sig).expect("conv4: acc·σ leaves 128 bits")
         })
         .collect();
@@ -1555,8 +1564,9 @@ pub fn conv4_silu(
                 let s = (ent.e - e_min) as u32;
                 assert!(s < 80, "conv4: window exponent spread out of range");
                 let x = (ent.vals[j] as i128) << s;
-                // Checked in every build (a pre-state's window bases are a party's); the C header's
-                // k3q_mul128_i32 flags the same overflow, so a GPU run hands the rule to the CPU, which voids.
+                // Checked in every build: an internal invariant. A referee's pre-state has its window bases in
+                // [−47, 17] (refused outside it when read), so the spread is at most 64 and no product leaves 128
+                // bits; the C header's k3q_mul128_i32 flags the same overflow.
                 acc = acc.checked_add(x.checked_mul(taps.q[j * 4 + t] as i128).expect("conv4: a tap product leaves 128 bits")).expect("conv4: the sum leaves 128 bits");
             }
             // σ argument: RNE to Q6.9, clamped to the i16 LUT index domain. The grid is the window base plus the
