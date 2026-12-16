@@ -185,12 +185,11 @@ fn an_oversized_prompt_is_refused_before_fixture_preparation() {
 }
 
 /// **Decision mode reads a fixed list of flags; every other one is refused as a class**. These
-/// nine were accepted and ignored. Each is refused with exit 2 before any fixture preparation, and a flag the mode DOES
+/// were accepted and ignored. Each is refused with exit 2 before any fixture preparation, and a flag the mode DOES
 /// read (`--nonce`) passes the allowlist, so the refusal is the list's and not the mode's.
 #[test]
 fn decision_mode_refuses_every_flag_it_does_not_read() {
     for (flag, value) in [
-        ("assert", "x"),
         ("check-every", "4"),
         ("snapshot-every", "1"),
         ("save-final-state", "/nonexistent/s.bin"),

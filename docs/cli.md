@@ -108,9 +108,8 @@ unknown flag (exit 2). A run that uses one says so first, on stderr, with a line
 | `--force-token P` | `dispute` | challenges the token drawn at pass `P` whatever its replay found |
 | `--force-score P` | `dispute` | challenges a decision claim's score whatever its replay found |
 
-Diagnostics that change no output a party relies on: `claim --timing FILE` (the run's timing), `claim --assert e2pp`
-(the commitment-cost thresholds), `claim --check-every N` (the incremental state root checked against a full
-recomputation every `N` positions).
+Diagnostics that change no output a party relies on: `claim --timing FILE` (the run's timing), `claim --check-every N`
+(the incremental state root checked against a full recomputation every `N` positions).
 
 ## Run and device flags
 

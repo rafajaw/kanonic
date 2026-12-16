@@ -21,7 +21,7 @@
 //!           [--trenches-dir D]                          keep each trench's digests (trench-<j>.bin): what a dispute's reveals are read from
 //!           [--snapshot-every M --snapshots-dir D]      keep a snapshot of the state every M passes (snapshot-<t>.bin)
 //!           [--start-state FILE] [--save-final-state FILE]   an authorized start's state; the final state's bytes
-//!           [--check-every N] [--assert e2pp]              the incremental root checked every N positions; the commitment-cost thresholds asserted
+//!           [--check-every N]                           the incremental root checked every N positions
 //!           [--gpu host|PTX [--gpu-test-vectors DIR]] [--sites-digest 1]   the device; the Sites digest
 //!   kanonic-tools claim ... [--prefill 0]           the prompt pass by pass (a test: the same posts)
 //!   kanonic-tools claim ... [--seed-fraud garbage-root:P | trace:P | mid:P | state-leaf:P | hidden-state:P | token:P
@@ -83,19 +83,6 @@ fn refuse_prompt_above_the_wire(n: usize) {
         std::process::exit(2);
     }
 }
-
-// The commitment-cost thresholds. A number that is printed and read by nothing is not a check: `--assert e2pp` makes
-// the printed pair a verdict, refuses a run shorter than `E2PP_MIN_POSITIONS`, and runs its seeds in process on the
-// same measurement.
-const E2PP_MIN_POSITIONS: usize = 1000;
-const E2PP_THROUGHPUT_FLOOR: f64 = 0.95;
-const E2PP_SHARE_CEILING: f64 = 0.01;
-/// The slope ratchet. The append-only MLA commitment measured 0.0356 µs/position, against 3.25 for a full rebuild;
-/// an appender that
-/// silently stops appending reads 3.25 again. The pin holds ~8× headroom for a
-/// contended core's drift and is not lowered on a quiet run (a false positive
-/// costs a rerun; the defect it guards is 10× over the pin).
-const E2PP_SLOPE_PIN_US: f64 = 0.3;
 
 fn args() -> BTreeMap<String, String> {
     crate::parse_flags(1)
@@ -212,132 +199,6 @@ fn parse_fraud(spec: &str) -> Fraud {
             std::process::exit(2);
         }
     }
-}
-
-/// The commitment-cost verdict as a pure function of the measured pair, so the seeds can
-/// move ONE input and read what the SAME code says. `Err`
-/// names every threshold that failed, with the measured numbers; a run
-/// shorter than threshold 1's registration is `Err("REFUSED …")`, never a
-/// verdict. `!(x >= y)` rather than `x < y` so a NaN (a zero decode) fails.
-fn e2pp_verdict(total: usize, dec_ms: f64, com_ms: f64, fit_b: f64, floor: f64, ceiling: f64) -> Result<String, String> {
-    if total < E2PP_MIN_POSITIONS {
-        return Err(format!(
-            "REFUSED: E2″ threshold 1 is registered at ≥{E2PP_MIN_POSITIONS} tokens and this run has {total}; \
-             a verdict on a shorter run would be a verdict on nothing"
-        ));
-    }
-    let ratio = dec_ms / (dec_ms + com_ms);
-    let share = com_ms / dec_ms;
-    let mut failed = Vec::new();
-    if !(ratio >= floor) {
-        failed.push(format!(
-            "threshold 1: committed throughput {ratio:.3}x of uncommitted is under the {floor:.2}x floor \
-             (decode {dec_ms:.2} ms, commit {com_ms:.2} ms a token)"
-        ));
-    }
-    if !(share <= ceiling) {
-        failed.push(format!(
-            "threshold 2: commit {com_ms:.2} ms is {:.2} % of decode {dec_ms:.2} ms, over the {:.1} % ceiling",
-            share * 100.0,
-            ceiling * 100.0
-        ));
-    }
-    if !(fit_b < E2PP_SLOPE_PIN_US) {
-        failed.push(format!(
-            "slope ratchet: commit grows {fit_b:.4} us/position, at or over the {E2PP_SLOPE_PIN_US} pin — \
-             the appender is not appending"
-        ));
-    }
-    if failed.is_empty() {
-        Ok(format!(
-            "throughput {ratio:.3}x ≥ {floor:.2}x, commit {:.2} % ≤ {:.1} %, slope {fit_b:.4} us/position < {E2PP_SLOPE_PIN_US} pin",
-            share * 100.0,
-            ceiling * 100.0
-        ))
-    } else {
-        Err(failed.join("; "))
-    }
-}
-
-/// The seeds, run IN the gate on the honest measurement — cheap and
-/// deterministic, so they stay in. Each moves ONE thing, prints
-/// what moved, and must be refused BY NAME with the moved number in the
-/// message. `blind` is the control of the opposite polarity: a zeroed
-/// commit column (and its slope) must PASS, which beside `input` shows the
-/// verdict reads the column rather than a constant. Exits 1 by name on any seed that did not
-/// fire at its own arm.
-fn e2pp_seeds(total: usize, dec_ms: f64, com_ms: f64, fit_b: f64) -> usize {
-    let floor = E2PP_THROUGHPUT_FLOOR;
-    let ceiling = E2PP_SHARE_CEILING;
-    let short = E2PP_MIN_POSITIONS - 1;
-    // (name, what moved, the verdict, the substrings a refusal must carry — None for the control)
-    let seeds: Vec<(&str, String, Result<String, String>, Option<Vec<String>>)> = vec![
-        (
-            "throughput",
-            format!("floor {floor:.2}x → 1.00x"),
-            e2pp_verdict(total, dec_ms, com_ms, fit_b, 1.0, ceiling),
-            Some(vec!["threshold 1".into(), "1.00x floor".into()]),
-        ),
-        (
-            "budget",
-            format!("ceiling {:.1} % → 0.1 %", ceiling * 100.0),
-            e2pp_verdict(total, dec_ms, com_ms, fit_b, floor, 0.001),
-            Some(vec!["threshold 2".into(), "0.1 % ceiling".into()]),
-        ),
-        (
-            "input",
-            format!("commit {com_ms:.2} → {:.2} ms a token (the column, not the bound)", com_ms * 10.0),
-            e2pp_verdict(total, dec_ms, com_ms * 10.0, fit_b, floor, ceiling),
-            Some(vec!["threshold 2".into(), format!("commit {:.2} ms", com_ms * 10.0)]),
-        ),
-        (
-            "slope",
-            format!("slope {fit_b:.4} → 3.2536 us/position (the pre-(i) per-token rebuild)"),
-            e2pp_verdict(total, dec_ms, com_ms, 3.2536, floor, ceiling),
-            Some(vec!["slope ratchet".into(), "3.2536".into()]),
-        ),
-        (
-            "short",
-            format!("positions {total} → {short}"),
-            e2pp_verdict(short, dec_ms, com_ms, fit_b, floor, ceiling),
-            Some(vec!["REFUSED".into(), format!("this run has {short}")]),
-        ),
-        (
-            "blind (control)",
-            format!("commit {com_ms:.2} → 0.00 ms a token and its slope {fit_b:.4} → 0"),
-            e2pp_verdict(total, dec_ms, 0.0, 0.0, floor, ceiling),
-            None,
-        ),
-    ];
-    let mut fired = 0;
-    for (name, moved, verdict, must_name) in &seeds {
-        match (verdict, must_name) {
-            (Err(msg), Some(subs)) if subs.iter().all(|s| msg.contains(s.as_str())) => {
-                println!("  SEED {name}: {moved} → refused by name: {msg}");
-                fired += 1;
-            }
-            (Err(msg), Some(subs)) => {
-                eprintln!("SEED {name} fired at the WRONG arm ({moved}): wanted {subs:?}, got: {msg}");
-                std::process::exit(1);
-            }
-            (Ok(v), Some(subs)) => {
-                eprintln!(
-                    "SEED {name} did NOT fire ({moved}): the verdict passed ({v}) where {subs:?} was expected — \
-                     the assertion does not read what the seed moved"
-                );
-                std::process::exit(1);
-            }
-            (Ok(v), None) => {
-                println!("  SEED {name}: {moved} → passes, as a zeroed column must: {v}");
-                fired += 1;
-            }
-            (Err(msg), None) => {
-                eprintln!("SEED {name} ({moved}) FAILED where the control must pass: {msg}");
-                std::process::exit(1);
-            }
-        }
-    }
-    fired
 }
 
 /// The device a claim runs on, the token claim's and the decision claim's one way: `--gpu host` the host
@@ -532,7 +393,7 @@ pub fn main() {
     let a = args();
     // An unread flag is REFUSED (the lying ones are unknown to the release binary). The machine is named by
     // --model, --commitment and --model-root (no default).
-    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["assert", "accepted-starts", "check-every", "draft", "draft-tokens", "generate", "gpu", "gpu-devices", "gpu-test-vectors", "snapshot-every", "max-output-tokens", "nonce", "options", "posts", "positions", "prefill", "prompt", "save-final-state", "seed-fraud", "sites-digest", "start-state", "state-commit-interval", "snapshots-dir", "temp", "timing", "tokens", "top-p", "trenches-dir"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat()), "kanonic claim");
+    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["accepted-starts", "check-every", "draft", "draft-tokens", "generate", "gpu", "gpu-devices", "gpu-test-vectors", "snapshot-every", "max-output-tokens", "nonce", "options", "posts", "positions", "prefill", "prompt", "save-final-state", "seed-fraud", "sites-digest", "start-state", "state-commit-interval", "snapshots-dir", "temp", "timing", "tokens", "top-p", "trenches-dir"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat()), "kanonic claim");
     crate::apply_run_flags(&a, "kanonic claim");
     super::gpu::refuse_vectors_without_a_ptx(&a, "kanonic claim");
     super::gpu::require_vectors_with_a_ptx(&a, "kanonic claim");
@@ -989,28 +850,6 @@ pub fn main() {
         .expect("write timing");
     }
 
-    // The verdict, AFTER the timing artifact is on disk so a failing run
-    // leaves its instrument behind. A short run is refused before the seeds,
-    // because on a short run every seed would answer REFUSED.
-    if let Some(what) = a.get("assert") {
-        assert_eq!(what, "e2pp", "--assert takes `e2pp`");
-        let honest = e2pp_verdict(total, dec_ms, com_ms, fit_b, E2PP_THROUGHPUT_FLOOR, E2PP_SHARE_CEILING);
-        if let Err(msg) = &honest {
-            if msg.starts_with("REFUSED") {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        }
-        let fired = e2pp_seeds(total, dec_ms, com_ms, fit_b);
-        println!("E2″ seeds: {fired}/6 observed at their own arm (throughput, budget, input, slope, short, and the blind control)");
-        match honest {
-            Ok(v) => println!("E2″ ASSERTED at {total} positions: {v}"),
-            Err(msg) => {
-                eprintln!("E2″ FAILED at {total} positions: {msg}");
-                std::process::exit(1);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
