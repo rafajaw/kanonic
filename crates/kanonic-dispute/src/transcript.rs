@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! the target      0 ‖ u64 j   a trench            or   1 ‖ u64 p   the token drawn at pass p
+//!                 or   2 ‖ u64 p   a decision claim's score, at its last pass p (only the evidence follows)
 //! then, until the game is ruled:
 //!   a reveal is awaited     the branches' digests                        Game::reveal_len bytes
 //!   a point is awaited      0 ‖ u64 index       or   1 ‖ u64 p           a point, or the token finish
@@ -175,8 +176,9 @@ fn replay_decision_trench<'a>(
 
 /// The awaited evidence's exact length, as a reader must have it before it loads anything. `None` while evidence is
 /// awaited means the game cannot size the layout (no real shape comes near a u64): the same void `submit_bytes` gives,
-/// `Void::Length` with `want: u64::MAX` and `got` the bytes left. Never 0: a 0 here sent a verifier to load a model for
-/// a transcript that could only be void.
+/// `Void::Length` with `want: u64::MAX` and `got` the bytes left, never 0: a 0 here sent a verifier to load a model for
+/// a transcript that could only be void. A rule that reads only public data (the embedding, the position) awaits
+/// `Some(0)` bytes, a real length.
 fn awaited_evidence_len(len: Option<u64>, left: usize) -> Result<u64, TranscriptVoid> {
     len.ok_or(TranscriptVoid::Move(Void::Length { want: u64::MAX, got: left as u64 }))
 }
