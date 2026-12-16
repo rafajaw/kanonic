@@ -28,8 +28,8 @@ pub const AF1_E_MAX: i32 = 24;
 /// AF1 exponent of an all-zero vector (mirrors spec §3.2's zero-row rule).
 pub(crate) const AF1_ZERO_E: i32 = AF1_E_MIN;
 /// **The FLOATING KF19 base of an AF1 store sits this far below the vector's AF1 exponent**
-/// (spec §2.5: "AF1 exponent − 7"). By the AF1 rule `|v / 2^e| ≤ 2^14`, so `x = 7` always fits:
-/// an AF1 store saturates only where the exponent clamp (`AF1_E_MAX`) binds.
+/// (spec §2.5: "AF1 exponent − 7"). By the AF1 rule `|v / 2^e| ≤ 2^14` wherever the exponent clamp (`AF1_E_MAX`) does
+/// not bind, and `< 2^15` where it does, so `x = 7` always fits: an AF1 store saturates only where that clamp binds.
 pub const AF1_BASE_OFFSET: i32 = 7;
 /// The GRID of an all-zero AF1 vector: its exponent's base, `AF1_ZERO_E − AF1_BASE_OFFSET`. The exponent and the base
 /// are different numbers; `Af1.e` holds the base.
@@ -811,7 +811,8 @@ pub fn eps_hat(den: u128, k: i32) -> u128 {
 /// REQUIRES `g ≥ RMS_EPS_E_MIN` (asserted in [`rms_scale_parts`]); it never clamps.
 ///
 /// Why −28: at g = −28, `ε̂ ≤ 2^76/10^5 < 2^59.4`, and with the AF1 input
-/// read at its exponent (\|x̂\| ≤ 2^14, so `divRNE(Σx̂², D, 20) ≤ 2^48`) the isqrt argument stays below 2^59.42.
+/// read at its exponent (\|x̂\| ≤ 2^14 where §2.5's exponent clamp does not bind, `< 2^15` where it does, so
+/// `divRNE(Σx̂², D, 20) < 2^50`) the isqrt argument stays below 2^59.42.
 ///
 /// **Do not floor only ε̂'s EXPONENT.** With Σx̂² left on the input grid, ε would be added in the wrong units below
 /// −28 (effective ε·4^(e+28)), and where ε dominates, the output IS x/√ε, so that is a different function. Real K3.1

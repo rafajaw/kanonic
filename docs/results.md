@@ -60,7 +60,7 @@ With earlier versions of this code, on real layers over 128 positions of real te
 Every number here comes from a command in this repository, run on the synthetic fixture: K3.1 Pro's architecture at
 small widths, with seeded weights, written to `out/` on first use (`kanonic-fixture`).
 
-**The spec root** of this tree is `ccde07bab350f7d4823f339cd0bbf89132e2c5a07c06d16e7d73a6571617f889` (`kanonic_machine::spec::spec_hash`; the test
+**The spec root** of this tree is `9379c820d7f47189e855540ccedc49685e084b4742c3788e37dfb701b93d61b8` (`kanonic_machine::spec::spec_hash`; the test
 `docs_results_states_this_trees_spec_root` checks this line).
 
 **The test suites** (`RUST_TEST_THREADS=1 cargo test --release`): 421 tests pass, and 28 are ignored by default

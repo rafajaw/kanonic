@@ -280,8 +280,8 @@ The rows of one matmul carry different grids. They leave the matmul in one of tw
 - **As AF1** (`RawRows::to_af1`): stored by the AF1 rule (§2.5) from the rows' EXACT values, each on its own grid:
   `amax` is the largest magnitude over the nonzero rows, compared exactly, and every row is encoded from its own exact
   value. No bound on the spread of the rows' grids applies. An all-zero result is the all-zero AF1 vector.
-- **On a fixed grid `t`** (`RawRows::to_fixed`): each row is regridded to `t`, one `rshr` per row. The logits use
-  this (§6.8).
+- **On a fixed grid `t`** (`RawRows::to_fixed`): each row is regridded to `t`, one regrid per row: an `rshr` from a
+  finer grid, an exact left shift from a coarser one (a head row with `e_row > 7`). The logits use this (§6.8).
 
 ### 4.2 Fixed-grid conversions
 
@@ -402,9 +402,9 @@ per-tensor weight `(ŵ, e_w)` (§3.2); `D` is the vector's length.
 centered vector `c_j = n · x̂_j − Σ_i x̂_i` is exact and lies on the power-of-two grid `g − log2 n`, where `g` is the
 key's `g_in`. Its RMSNorm by the rule above (the same ε, the same rounding; the centered vector's stored grid is
 `g − log2 n`, so it is regridded to `max(g − log2 n, −28)`, a second rounding when that floor binds) is the
-normalized KF19 vector `y`. The bias, a per-tensor weight, is
-regridded to `2^−13` (`rshr`), added to `y` exactly, and the exact sum is re-encoded as KF19 on base `2^−13`; the
-rail is a counted site.
+normalized KF19 vector `y`. The bias, a per-tensor weight, is regridded to `2^−13` (an `rshr`, or an exact left shift
+when its grid is coarser), added to `y` exactly, and the exact sum is re-encoded as KF19 on base `2^−13`; the rail is
+a counted site.
 
 **The L2 norm** (the KDA query and key; `l2norm_q015_exact`). Input: EXACT values `x_j` on grid `2^g`, `g ≤ 0`.
 1. Let `sh = max(0, bitlen(max |x|) − 46)` and `g₂ = g + sh`. The values are moved to `2^g₂` (`rshr` by `sh`), so
@@ -623,7 +623,9 @@ The counter `p` is the request-local index of the pass whose logits are drawn fr
 first input token, whatever the start, so the first draw has `p = |input| − 1`. From the empty start `p` equals the
 position counter of the state the pass starts from (§8.1). From an authorized start at position `P` (§8.4) that
 counter is `P + p`, and the sampler still uses `p`: the seed is the request's own (below), so each of the request's
-draws has its own block.
+draws has its own block. A sampled draw at `p ≥ 2^32` is past the block counter and outside the machine: no token is
+drawn there, and the referee's token rule there is void (§8.7). The embedder's context cap keeps a request below it
+(`SECURITY_CONSIDERATIONS.md` §5, duty 1).
 
 **The sampler seed** (`InferenceRequest::sampler_seed`): `seed = BLAKE3(SAMPLER_SEED ‖ request_root)`, the tag's
 bytes then the request record's 32-byte root (§8.4). It is derived from the whole request, so no party can choose it
@@ -949,12 +951,21 @@ state leaf is parsed by the canonical parsers of §2.5 and §8.2, so a byte stri
   loses the claim: a posted root with no tree under it has no valid reveal, and only that deadline ends it. A
   challenger that does not move lets its challenge lapse.
 
-**The domain.** A rule is total. Evidence whose authenticated inputs push a bound of §11 out of range fires one of
-the machine's assertions. It is void (`Invalid::OutOfDomain`), never a ruling, and in a referee never a halt. A
-pre-state holding a stored key outside the §11 domain is refused earlier, when it is read, before it is authenticated
-or used (`Invalid::PreState`): void the same way. Honest evidence is never void: its inputs are the machine's own
-values. The boundary is a panic boundary, so it needs panics
-to unwind, which is Rust's default. An embedder that builds with `panic = "abort"` turns void evidence into a halt.
+**The domain.** A rule is total over the machine's domain, and evidence outside it is refused, typed, before the
+operation it bounds: a rule input outside the residual's 32 bits, before any arithmetic (`Invalid::Inputs`); a
+pre-state holding a stored key outside the §11 domain, or a convolution window base outside the AF1 range `[−47, 17]`
+(§2.5), refused when it is read, before it is authenticated or used (`Invalid::PreState`); a sampled draw past the
+32-bit block counter, before the draw (§7, `Invalid::OutOfDomain`). Each is void, never a ruling. Honest evidence is
+never void: its inputs are the machine's own values.
+
+**The referee's failure is neither a ruling nor a void** (`RefereeFailure`). The referee could not rule
+(`Unavailable`: its weight sources serve no bytes that check, its model does not hold the rule's piece or is of
+another config than the game's), or an unwind escaped the referee's run (`Unexpected`: an internal assertion of §11
+or another panic, which no party's value reaches on the published checkpoint: a defect). It judges nothing and
+changes no game; the same move goes to a referee that can rule. On a backend, only the CPU's run of the rule can give
+`Unexpected`: the backend's own failures hand the rule to the CPU, and a failing weight source is `Unavailable` from
+either run. The boundary is a panic boundary, so it needs panics to unwind, which is Rust's default: `kanonic-dispute`
+refuses to build with `panic = "abort"`.
 
 **Why a false claim loses.**
 - An honest challenger replays the posts' own tokens from the start (`replay_posts_kept`) and disputes the first
@@ -1129,23 +1140,28 @@ revision, not a warning):
 
 Every exact intermediate fits its integer type; where a bound depends on the data, the code either asserts it (an
 internal invariant) or refuses a party-supplied value that violates it. An internal assertion stops the machine
-instead of producing a value; a bound on a stored or authenticated value makes the state or the rule VOID, never a
-panic. A sum or product over a value a party supplies is CHECKED arithmetic, so that an overflow stops the rule the
-same way in every build and on every backend (a void), never wraps into a value. The bounds the widths rest on, by the
+instead of producing a value (in a referee, the referee's failure, §8.7: never a void); a bound on a stored or
+authenticated value makes the state or the rule VOID, never a panic. A sum or product that a value could push past
+its type is CHECKED arithmetic, so that an overflow stops the rule the same way in every build and on every backend,
+never wraps into a value. The bounds the widths rest on, by the
 function that relies on each (`kanonic_machine::ops` unless named):
 
 - **The residual's domain.** Every vector a rule reads (a trace leaf: `v_j`, `m_l`, an AttnRes block) is the residual
   stream, which the machine saturates to 32 bits at every write (§6.1's adds, §6.3's mix). A rule input holding a value
   outside `[−2^31, 2^31 − 1]` is no value any run writes: the evidence is VOID before any arithmetic reads it. Inside
   it, `Σx̂² < 2^75` over K3.1's width, far inside the RMSNorm bound below.
-- **A convolution window's base** (§8.1) is a stored value: its spread below the newest is asserted under 80, and the
-  products it scales are checked (`conv4_silu_exact`, `conv4_silu`).
+- **A convolution window's base** (§8.1) is a stored value, in the AF1 range `[−47, 17]` or the pre-state is void
+  (§8.7). So the four bases a convolution reads (three stored, the pass's own) spread at most 64 above the least of
+  them, and the products they scale fit: `acc ≤ 2^103`, `acc · σ ≤ 2^118`. The spread's assertion under 80 and the
+  checked products (`conv4_silu_exact`, `conv4_silu`) guard that invariant.
 - **The AF1 store** (§4.1, `RawRows::to_af1`) has no bound on the spread of its rows' grids: each row is encoded from its
   own exact value.
 - **A regrid's left shift** (`regrid_i128`, the exact move of a value to a finer grid) is below 100 and exact, both
-  asserted: an internal invariant of the formats' ranges. A regrid whose result is then SATURATED or clamped uses
-  `regrid_i128_sat` instead: exact where the shifted value fits 127 bits, saturating past it, and total over its
-  arguments, so it gives the rail or the clamp its section defines. Nine call sites: the KF19 store (§2.5,
+  asserted: an internal invariant of the formats' ranges. A regrid whose result is then SATURATED or clamped, at a
+  site whose left shift is not bounded below 100, uses `regrid_i128_sat` instead (where it is bounded, as in
+  `to_fixed_i16` and the residual add, the exact regrid gives the same value): exact where the shifted value fits 127
+  bits, saturating past it, and total over its arguments, so it gives the rail or the clamp its section defines. Nine
+  call sites: the KF19 store (§2.5,
   `kf19_encode_i128`); the Q6.9 conversions of the KDA decay input (`kda_z9`), of the KDA update gate (`kda_beta`),
   of the convolution's sum (`conv4_silu_exact`, `conv4_silu`) and of the router's score (`compute_router_q69`)
   (§6.4, §6.6); the convolution's product on its output grid (`conv4_silu`); the LayerNorm bias on the norm's output
@@ -1168,7 +1184,8 @@ function that relies on each (`kanonic_machine::ops` unless named):
   `−18 … −3`) with at least 16 binades of margin on each side. **It is the domain the machine's arithmetic is
   specified for:** the bounds of this section are stated for checkpoints inside it, and no site is required to be
   total over the bf16 exponent range. An internal assertion that an admitted checkpoint still reaches stops the
-  machine on that model, a trusted input (`SECURITY_CONSIDERATIONS.md` §1.1); it does not produce a value.
+  machine on that model, a trusted input (`SECURITY_CONSIDERATIONS.md` §1.1); it does not produce a value (in a
+  referee, the referee's failure, §8.7).
 
 - KF19 wide values `|w| < 2^22`; AF1 values `< 2^22` at the base (`≤ 2^21` wherever §2.5's exponent clamp does
   not bind).
@@ -1179,8 +1196,9 @@ function that relies on each (`kanonic_machine::ops` unless named):
   64 bits.
 - RMSNorm (`rms_scale_arg`): `Σx̂² < 2^100`, asserted, and `ε̂ < 2^59.4` at the floor grid `−28`, so the isqrt argument
   `RNE(Σx̂² · 2^20 / D) + ε̂` is below `2^121` (a 128-bit isqrt). For a norm that reads an AF1 vector at its exponent
-  (`|x̂| ≤ 2^14`) it stays below `2^59.42`; NOT for the DSA indexer's key LayerNorm, whose centered input
-  (`|c| ≤ 2 · n · 2^14`) can put it near `2^64`, nor for a fixed-grid input.
+  (`|x̂| ≤ 2^14` wherever §2.5's exponent clamp does not bind, `< 2^15` where it does) it stays below `2^59.42`; NOT for
+  the DSA indexer's key LayerNorm, whose centered input (`|c| ≤ 2 · n · 2^14`) can put it near `2^64`, nor for a
+  fixed-grid input.
 - The DSA score (§6.5, `dsa_score`): `|q̂|, |ŵ| ≤ 32767`, and the stored key `k̂` satisfies
   `|k̂| · H · d · 2^30 < 2^63` (equivalently `|k̂| < 2^63 / (H · d · 2^30)`, which is `2^21` at K3.1, H 32 and d 128).
   The bound is SUFFICIENT for the score to fit 64 bits; the machine does not rely on it for exactness — `dsa_score`
