@@ -213,7 +213,7 @@ fn verify_main() {
     };
     eprintln!("kanonic verify: {}", machine.describe());
     let (true, Some(path)) = (a.contains_key("posts"), a.get("transcript")) else {
-        eprintln!("usage: kanonic verify --posts DIR --transcript FILE [--accepted-starts FILE] [--gpu PTX|host] [--weights DIR --model-root HEX [--keep DIR]]");
+        eprintln!("usage: kanonic verify --posts DIR --transcript FILE [--accepted-starts FILE] [--gpu PTX|host] (--model DIR --commitment FILE --model-root HEX | --weights DIR --model-root HEX [--keep DIR])");
         std::process::exit(2);
     };
     // A decision claim's transcript is tag 0 (its trench, the same descent) or tag 2 (its score game, spec §8.8): one

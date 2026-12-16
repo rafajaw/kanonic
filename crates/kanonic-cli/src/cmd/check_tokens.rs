@@ -18,6 +18,7 @@
 //! ```text
 //! kanonic check-tokens --posts DIR [--output-tokens FILE] [--chunk N] [--expect-request FILE] [--start-state FILE]
 //!                      [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]]
+//!                      --model DIR --commitment FILE --model-root HEX   the machine (no default)
 //!   exit 0  TOKENS MATCH: every draw compared is the posted id
 //!   exit 1  TOKEN MISMATCH: the first pass whose draw is not the posted id, with both ids
 //!   exit 2  refused, nothing was checked: the posts are malformed or are a decision claim's, there is no output id,
@@ -79,7 +80,7 @@ pub fn main() {
     if !a.contains_key("posts") {
         eprintln!(
             "usage: kanonic check-tokens --posts DIR [--output-tokens FILE] [--chunk N] [--expect-request FILE] [--start-state FILE] \
-             [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]]"
+             [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]] --model DIR --commitment FILE --model-root HEX"
         );
         std::process::exit(2);
     }

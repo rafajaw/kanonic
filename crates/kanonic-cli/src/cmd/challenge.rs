@@ -14,6 +14,7 @@
 //! ```text
 //! kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE]
 //!                   [--gpu PTX|host [--gpu-test-vectors DIR]]
+//!                   --model DIR --commitment FILE --model-root HEX   the machine (no default)
 //!   exit 0  no divergence: the posts replay exactly
 //!   exit 1  a divergence: the first trench whose root differs, or the first drawn token that differs
 //!   exit 2  refused: the posts are malformed or the reply has not ended, they name rules or weights this challenger
@@ -49,7 +50,7 @@ pub fn main() {
     let machine = kanonic_dispute::honest::MachinePaths::from_args(&a, "kanonic challenge");
     eprintln!("kanonic challenge: {}", machine.describe());
     if !a.contains_key("posts") {
-        eprintln!("usage: kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]]");
+        eprintln!("usage: kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]] --model DIR --commitment FILE --model-root HEX");
         std::process::exit(2);
     }
     // The posts, checked as a chain would accept them, then replayed to the first trench or token that differs.

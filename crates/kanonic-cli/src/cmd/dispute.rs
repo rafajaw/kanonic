@@ -27,6 +27,7 @@
 //! ```text
 //! kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE]
 //!                 [--force-trench J | --force-token P | --force-score P] [--transcript FILE]
+//!                 --model DIR --commitment FILE --model-root HEX   the machine (no default)
 //!   exit 0  nothing to dispute, or the (forced) challenge is refuted
 //!   exit 1  fraud ruled
 //!   exit 2  refused: malformed posts, usage, or a challenge the posts or the operator's data do not hold. Nothing was
@@ -385,7 +386,7 @@ pub fn main() {
     let machine = kanonic_dispute::honest::MachinePaths::from_args(&a, "kanonic dispute");
     eprintln!("kanonic dispute: {}", machine.describe());
     let (true, Some(operator)) = (a.contains_key("posts"), a.get("operator").map(std::path::PathBuf::from)) else {
-        eprintln!("usage: kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE] [--force-trench J | --force-token P | --force-score P]");
+        eprintln!("usage: kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE] [--force-trench J | --force-token P | --force-score P] [--transcript FILE] --model DIR --commitment FILE --model-root HEX");
         std::process::exit(2);
     };
     let forced = match (force_trench, force_token) {
