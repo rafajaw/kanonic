@@ -251,7 +251,7 @@ Scaled by that, its 1 M case would be ~0.5–1 min (derived).
 | **the weights** (no source serves bytes that check against the model root) | The read unwinds with `kanonic_load::files::Unavailable`, through `adjudicate` and from a GPU's run alike: the referee **could not rule** (`kanonic verify` exits 3). Never a void: the evidence is not at fault. Never a ruling. | No ruling. Re-run it with other sources. |
 | **time** | The ruling is computed after your deadline. | Your silence rule decides. |
 | **a working GPU** (driver error, device memory, another program holding it) | The GPU's run gives no ruling, so `adjudicate` discards it and runs the whole rule again on the CPU, from the evidence. | **The CPU's ruling or void**, exactly a CPU referee's. It costs the GPU's time up to the failure, plus the CPU's (§2.3). |
-| **unwinding** (built with `panic = "abort"`) | Any void evidence halts the process instead (`docs/limits.md`). | No ruling. |
+| **unwinding** (built with `panic = "abort"`) | `kanonic-dispute` does not compile: the build is refused, because a failure inside a rule's run would halt the process instead of being caught. | No such referee can be built. |
 
 **Every other row ends in no ruling, and no ruling is an escape.**
 - **A fraud** whose dispute is never ruled is not convicted by that dispute.
@@ -289,7 +289,7 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
    - run it in its own process, with a memory limit below the machine's, so that an out-of-memory kills the ruling
      and nothing else on the machine;
    - build with `panic = "unwind"`, Rust's default. Unwinding is how a void is caught, and how a failed GPU run is
-     handed to the CPU.
+     handed to the CPU. `kanonic-dispute` refuses to compile with `panic = "abort"`.
 8. **Price the challenge:** a challenger bond, or a fee, that covers your referee's worst-case cost and the defender's
    reveals, forfeited on a Refuted ruling. Limit the concurrent disputes on one claim.
 9. **Make the weights available to your referees inside the window, from sources the operator does not control.**

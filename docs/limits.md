@@ -46,9 +46,9 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
 
 - **Void is never a ruling.** Evidence whose authenticated inputs fire one of the machine's assertions is void (a
   pre-state holding a stored key outside the §11 domain is refused when it is read, `Invalid::PreState`, void the same
-  way). The boundary is a panic that unwinds, Rust's default: build with `panic = "unwind"` (an embedder built with
-  `panic = "abort"` turns void evidence into a halt). An input that fires no assertion is computed as the machine
-  computes it, by the referee and every honest party alike.
+  way). The boundary is a panic that unwinds, Rust's default: `kanonic-dispute` refuses to compile with
+  `panic = "abort"`, which would turn a failure inside a rule's run into a halt. An input that fires no assertion is
+  computed as the machine computes it, by the referee and every honest party alike.
 - **A posted root with no tree under it** cannot be revealed, so the claim loses at the embedder's deadline for the
   reveal; likewise a tree whose shape is not the layout's. The embedder sets that deadline (`SECURITY_CONSIDERATIONS.md`).
 - **The proof to a third party is the game's transcript.** Anyone holding the model can make the defender's reveals by
