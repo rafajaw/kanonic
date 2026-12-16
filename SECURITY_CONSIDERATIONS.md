@@ -106,6 +106,12 @@ Everything else is trusted by configuration. The core does not check it again, a
   them. It is not claimed total over every bf16 value: an internal assertion that an admitted checkpoint still
   reaches stops the machine on that model, for every party alike (the referee's failure, `Unexpected`, §4). That is a
   property of the model you pinned, not an input a counterparty supplies.
+  **Admitting a checkpoint other than the published one requires three admission checks first,** which the load bound
+  does not make and the published checkpoint passes: the DSA indexer's key-norm gain and bias keep every key a replay
+  computes inside the §11 domain (a key bias of 256 already makes one at `2^21`); the head's logits stay in 64 bits
+  through the sampler's scaling at the smallest temperature; and the KDA head's RMSNorm sum of squares stays below
+  `2^100` (a head dimension of 128 leaves one bit). Without them a party's in-range value can reach an internal
+  assertion on that checkpoint: the referee's failure, never a ruling.
   The loader's per-row bias `i64` is a load-path expect, not a grid a rule reaches. The AttnRes score's division
   (`fx::div_rne_shift`) is exact with a zero numerator and with a negative shift (0 or ±1 where the scaled
   denominator reaches 2^128); a positive shift whose exact score leaves i64 is the spec §11 bound, not a value. If no
