@@ -13,9 +13,11 @@
 //!   exit 2  REFUSED: a flag, the posts (malformed, or not a claim this verifier admits) or the transcript file (not
 //!           there, or unreadable). Nothing was judged: no ruling and no void
 //!   exit 3  COULD NOT RULE: this machine failed: the weights the rule reads could not be fetched and checked, the
-//!           model does not load or its commitment does not check, or the transcript does not fit in memory. No
-//!           ruling and no void
+//!           model or its config does not load, its commitment does not check, or the transcript does not fit in
+//!           memory. No ruling and no void
 //!   exit 4  VOID: the transcript does not replay exactly. Never a ruling: the move it carries stays owed
+//!   exit 6  REFEREE DEFECT: an unexpected failure while ruling (an internal assertion, a bug). No legitimate path
+//!           leads here. No ruling and no void: hold the dispute and confirm on an independent CPU referee
 //! ```
 //!
 //! `--weights DIR` is a referee that keeps no weights: the model package (`commit.json`, the Merkle nodes
@@ -144,8 +146,35 @@ fn derived_transcript_len(head: &[u8], expected: u64, left: usize) -> Result<u64
     moves.checked_add(expected).ok_or_else(|| format!("the moves' {moves} bytes and the evidence's derived {expected} do not fit a u64"))
 }
 
+/// **The referee's failure** ([`kanonic_dispute::adjudicate::RefereeFailure`]): neither a ruling nor a void, and it
+/// judges nothing. Its exit code and the line printed: it could not rule, exit 3; an unexpected failure while ruling, a
+/// defect, exit 6.
+pub(super) fn get_referee_failure_exit(f: &kanonic_dispute::adjudicate::RefereeFailure) -> (i32, String) {
+    use kanonic_dispute::adjudicate::RefereeFailure;
+    match f {
+        RefereeFailure::Unavailable(why) => {
+            (3, format!("COULD NOT RULE: {why}. No ruling and no void: the same move goes to a referee that can rule."))
+        }
+        RefereeFailure::Unexpected(why) => (
+            6,
+            format!(
+                "REFEREE DEFECT: an unexpected failure while ruling ({why}). No ruling and no void: hold the dispute, \
+                 both clocks stopped, and confirm on an independent CPU referee."
+            ),
+        ),
+    }
+}
+
+/// [`get_referee_failure_exit`]: the line on stdout, and the process exits with its code.
+pub(super) fn exit_referee_failure(f: kanonic_dispute::adjudicate::RefereeFailure) -> ! {
+    let (code, line) = get_referee_failure_exit(&f);
+    println!("{line}");
+    std::process::exit(code)
+}
+
 pub fn main() {
-    // The referee's own weight sources failing is not a ruling and not a void: it could not rule (exit 3).
+    // The referee's own weight sources failing while the model LOADS is not a ruling and not a void: it could not rule
+    // (exit 3). During the ruling the game's entry points return the failure typed (`exit_referee_failure`).
     let ran = std::panic::catch_unwind(verify_main);
     if let Err(e) = ran {
         match e.downcast_ref::<kanonic_load::files::Unavailable>() {
@@ -202,7 +231,9 @@ fn verify_main() {
     });
     let len = transcript.metadata().ok().map(|m| m.len());
     let (bytes, layout) = read_transcript(&mut transcript, path, len, &mut || {}, |head| {
-        kanonic_dispute::transcript::needs_with_size(stream, root, cfg, authorized, head).map_err(|e| format!("{e:?}"))
+        kanonic_dispute::transcript::needs_with_size(stream, root, cfg, authorized, head)
+            .unwrap_or_else(|f| exit_referee_failure(f))
+            .map_err(|e| format!("{e:?}"))
     })
     .unwrap_or_else(|e| {
         println!("VOID TRANSCRIPT: {e}. It does not replay, so it rules nothing.");
@@ -225,7 +256,7 @@ fn verify_main() {
     let calls = referee_backend(&a, &mut model);
     let ruled = kanonic_dispute::transcript::verify(stream, root, cfg, authorized, &model, &bytes);
     print_run(&model, &calls);
-    match ruled.unwrap_or_else(|e| void(e)) {
+    match ruled.unwrap_or_else(|f| exit_referee_failure(f)).unwrap_or_else(|e| void(e)) {
         Outcome::Fraud { trench, at, what } => {
             println!("FRAUD: trench {trench}, {at:?}: the {what} differs. The claim is false.");
             std::process::exit(1);
@@ -252,6 +283,7 @@ fn verify_decision(a: &std::collections::BTreeMap<String, String>, machine: &kan
     let len = transcript.metadata().ok().map(|m| m.len());
     let (bytes, layout) = read_transcript(&mut transcript, path, len, &mut || {}, |head| {
         kanonic_dispute::transcript::needs_decision_with_size(stream, root, cfg, authorized, head)
+            .unwrap_or_else(|f| exit_referee_failure(f))
             .map_err(|e| format!("{e:?}"))
     })
     .unwrap_or_else(|e| {
@@ -274,7 +306,7 @@ fn verify_decision(a: &std::collections::BTreeMap<String, String>, machine: &kan
     let calls = referee_backend(a, &mut model);
     let ruled = kanonic_dispute::transcript::verify_decision(stream, root, cfg, authorized, &model, &bytes);
     print_run(&model, &calls);
-    match ruled.unwrap_or_else(|e| void(e)) {
+    match ruled.unwrap_or_else(|f| exit_referee_failure(f)).unwrap_or_else(|e| void(e)) {
         Outcome::Fraud { trench, at, what } => {
             println!("FRAUD: trench {trench}, {at:?}: the {what} differs. The claim is false.");
             std::process::exit(1);
@@ -335,7 +367,7 @@ fn print_run(model: &kanonic_machine::model::Model, calls: &Option<std::rc::Rc<s
 /// beside a layer).
 /// The referee's model, through `kanonic-api`: exactly the piece the transcript needs, from the trusted
 /// checkpoint or from the fetched and checked files. A model that does not load (outside the load bound, a file the
-/// loader refuses) is "could not rule", exit 3: no ruling and no void, never a panic (it was exit 101).
+/// loader refuses) is "could not rule", exit 3: no ruling and no void, never a panic.
 fn load_referee_model(
     machine: &kanonic_dispute::honest::MachinePaths,
     layers: &[usize],
@@ -391,6 +423,48 @@ fn held(model: &kanonic_machine::model::Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The referee's failure has its own exits** (`docs/cli.md`): could not rule is 3, `COULD NOT RULE`; a defect is
+    /// 6, `REFEREE DEFECT`, with its hint in the line. `verify` and `dispute` exit through this one mapping on every
+    /// `Err` of a ruling or a preflight. The binary's own tests reach 3 only through the load-time exits (`main`'s
+    /// catch, `load_referee_model`), which print `COULD NOT RULE` too, and no build carries a trigger for a 6: so both
+    /// codes are pinned here, and the real wrapper's print and exit in a child process (the next test).
+    #[test]
+    fn a_referee_failure_exits_3_when_it_could_not_rule_and_6_on_a_defect() {
+        use kanonic_dispute::adjudicate::RefereeFailure;
+        let (code, line) = get_referee_failure_exit(&RefereeFailure::Unavailable("no source served the range".into()));
+        assert!(code == 3 && line.starts_with("COULD NOT RULE: no source served the range."), "could not rule: {code}: {line}");
+        let (code, line) = get_referee_failure_exit(&RefereeFailure::Unexpected("an internal assertion".into()));
+        assert!(code == 6 && line.starts_with("REFEREE DEFECT: ") && line.contains("(an internal assertion)"), "a defect: {code}: {line}");
+        assert!(!line.contains("VOID") && !line.contains("FRAUD") && !line.contains("REFUTED"), "a defect names no outcome: {line}");
+    }
+
+    /// **The exit wrapper itself, in a child process** ([`exit_referee_failure`]): its real print and exit, observed as
+    /// the child's status and stdout, 3 for could not rule and 6 for a defect. The test runs this test binary again on
+    /// this one test, with the failure to exit through as an extra argument; in that child it never returns.
+    #[test]
+    fn the_exit_wrapper_exits_with_the_mapped_code_in_a_child_process() {
+        use kanonic_dispute::adjudicate::RefereeFailure;
+        const NAME: &str = "cmd::verify::tests::the_exit_wrapper_exits_with_the_mapped_code_in_a_child_process";
+        match std::env::args().find(|a| a.starts_with("child-exit:")).as_deref() {
+            Some("child-exit:unavailable") => exit_referee_failure(RefereeFailure::Unavailable("no source served the range".into())),
+            Some("child-exit:unexpected") => exit_referee_failure(RefereeFailure::Unexpected("an internal assertion".into())),
+            Some(other) => panic!("an unknown child mode: {other}"),
+            None => {}
+        }
+        let cases = [
+            ("child-exit:unavailable", 3, "COULD NOT RULE: no source served the range. No ruling and no void"),
+            ("child-exit:unexpected", 6, "REFEREE DEFECT: an unexpected failure while ruling (an internal assertion)."),
+        ];
+        for (mode, code, line) in cases {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1", mode])
+                .output()
+                .expect("run the child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.code() == Some(code) && stdout.contains(line), "{mode}: exit {:?}: {stdout}", out.status.code());
+        }
+    }
 
     /// **The derived total is checked at the u64 edge.** Small totals are exact; a total of exactly
     /// `u64::MAX` is representable and allowed; one more is a refusal by name, never a wrapped bound.

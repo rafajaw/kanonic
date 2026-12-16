@@ -24,11 +24,15 @@
 //! **Void is never a ruling.** A reveal that does not recompute, or evidence that does not authenticate, is not the
 //! rule's, or leaves the machine's domain, changes nothing: the move stays owed.
 //!
+//! **The referee's failure is neither** ([`RefereeFailure`]): a submission returns
+//! `Result<Result<Outcome, Void>, RefereeFailure>`. On a failure the game is unchanged (its outcome is assigned last,
+//! after the rule) and the same evidence goes to a referee that can rule.
+//!
 //! **A refuted challenge is not a verdict on the claim.** Another challenge may still convict it.
 
 use crate::adjudicate::{
-    adjudicate, adjudicate_score, adjudicate_token, head_inputs, needed_inputs, pre_tree, DecisionCtx, Evidence, Invalid, Ruling,
-    TrenchCtx,
+    adjudicate_token, head_inputs, needed_inputs, pre_tree, rule_at_node, rule_score, run_guarded, unwind_unavailable, DecisionCtx,
+    Evidence, Invalid, RefereeFailure, Ruling, TrenchCtx,
 };
 use crate::request::{DecisionRequest, InferenceRequest, RequestError};
 use crate::descent::{Descent, Phase as Descending, PointError, RevealError};
@@ -373,21 +377,27 @@ impl Game {
     }
 
     /// The evidence at the awaited place, ruled by the referee's `model` (which must hold what [`Game::needs`] names).
-    /// Anyone may submit. A ruling ends the game; void evidence changes nothing.
-    pub fn submit(&mut self, model: &Model, evidence: &Evidence) -> Result<Outcome, Void> {
+    /// Anyone may submit. A ruling ends the game; void evidence and the referee's failure change nothing.
+    pub fn submit(&mut self, model: &Model, evidence: &Evidence) -> Result<Result<Outcome, Void>, RefereeFailure> {
+        run_guarded(|| self.submit_unguarded(model, evidence))
+    }
+
+    /// [`Game::submit`] inside an entry point's guard: may unwind, which the guard classifies.
+    pub(crate) fn submit_unguarded(&mut self, model: &Model, evidence: &Evidence) -> Result<Outcome, Void> {
         if self.outcome.is_some() {
             return Err(Void::OutOfTurn);
         }
-        // The shapes every size and input was derived from are the game's config: a model of another is not its referee.
+        // The shapes every size and input was derived from are the game's config: a model of another is not its
+        // referee, which could not rule.
         if model.cfg != self.cfg {
-            return Err(Void::Evidence(Invalid::Model("not the config the game was opened under")));
+            unwind_unavailable("the referee's model is not of the config the game was opened under".into());
         }
         let shape = *self.descent.shape();
         let (at, ruling) = if let Some(p) = self.token {
             let Claim::Token(request) = &self.claim else { return Err(Void::OutOfTurn) };
             (At::Token(p), adjudicate_token(model, &self.ctx(), request, &shape, self.descent.known(), p - self.passes.start, evidence))
         } else if let Descending::AtRule { node, digest } = self.descent.phase().clone() {
-            (At::Node(node), adjudicate(model, &self.ctx(), &shape, self.descent.known(), node, digest, evidence))
+            (At::Node(node), rule_at_node(model, &self.ctx(), &shape, self.descent.known(), node, digest, evidence))
         } else {
             return Err(Void::OutOfTurn);
         };
@@ -456,7 +466,12 @@ impl Game {
 
     /// [`Game::submit`] from bytes ([`crate::moves`]). A string of any length but [`Game::evidence_len`] is void
     /// before anything is parsed, hashed or reserved; a state leaf that is not canonical is void.
-    pub fn submit_bytes(&mut self, model: &Model, bytes: &[u8]) -> Result<Outcome, Void> {
+    pub fn submit_bytes(&mut self, model: &Model, bytes: &[u8]) -> Result<Result<Outcome, Void>, RefereeFailure> {
+        run_guarded(|| self.submit_bytes_unguarded(model, bytes))
+    }
+
+    /// [`Game::submit_bytes`] inside an entry point's guard.
+    pub(crate) fn submit_bytes_unguarded(&mut self, model: &Model, bytes: &[u8]) -> Result<Outcome, Void> {
         if self.outcome.is_some() {
             return Err(Void::OutOfTurn);
         }
@@ -466,7 +481,7 @@ impl Game {
             return Err(Void::Length { want: want.unwrap_or(u64::MAX), got: bytes.len() as u64 });
         }
         let evidence = moves::decode_evidence(&self.cfg, &layout, bytes).map_err(Void::Evidence)?;
-        self.submit(model, &evidence)
+        self.submit_unguarded(model, &evidence)
     }
 }
 
@@ -608,17 +623,23 @@ impl ScoreGame {
         self.evidence_layout()?.len(&self.cfg)
     }
 
-    /// The evidence, ruled by the referee's `model`. Anyone may submit. A ruling ends the game; void changes nothing.
-    pub fn submit(&mut self, model: &Model, evidence: &Evidence) -> Result<Outcome, Void> {
+    /// The evidence, ruled by the referee's `model`. Anyone may submit. A ruling ends the game; void and the referee's
+    /// failure change nothing.
+    pub fn submit(&mut self, model: &Model, evidence: &Evidence) -> Result<Result<Outcome, Void>, RefereeFailure> {
+        run_guarded(|| self.submit_unguarded(model, evidence))
+    }
+
+    /// [`ScoreGame::submit`] inside an entry point's guard.
+    pub(crate) fn submit_unguarded(&mut self, model: &Model, evidence: &Evidence) -> Result<Outcome, Void> {
         if self.outcome.is_some() {
             return Err(Void::OutOfTurn);
         }
         if model.cfg != self.cfg {
-            return Err(Void::Evidence(Invalid::Model("not the config the game was opened under")));
+            unwind_unavailable("the referee's model is not of the config the game was opened under".into());
         }
         let p = self.passes.start + self.q;
         let ctx = DecisionCtx { start_position: self.start_position, passes: self.passes.clone(), tokens: &self.tokens, prev: None };
-        let ruling = adjudicate_score(
+        let ruling = rule_score(
             model,
             &ctx,
             &self.shape,
@@ -639,7 +660,12 @@ impl ScoreGame {
 
     /// [`ScoreGame::submit`] from bytes ([`crate::moves`]). A string of any length but [`ScoreGame::evidence_len`] is
     /// void before anything is parsed, hashed or reserved.
-    pub fn submit_bytes(&mut self, model: &Model, bytes: &[u8]) -> Result<Outcome, Void> {
+    pub fn submit_bytes(&mut self, model: &Model, bytes: &[u8]) -> Result<Result<Outcome, Void>, RefereeFailure> {
+        run_guarded(|| self.submit_bytes_unguarded(model, bytes))
+    }
+
+    /// [`ScoreGame::submit_bytes`] inside an entry point's guard.
+    pub(crate) fn submit_bytes_unguarded(&mut self, model: &Model, bytes: &[u8]) -> Result<Outcome, Void> {
         if self.outcome.is_some() {
             return Err(Void::OutOfTurn);
         }
@@ -649,6 +675,6 @@ impl ScoreGame {
             return Err(Void::Length { want: want.unwrap_or(u64::MAX), got: bytes.len() as u64 });
         }
         let evidence = moves::decode_evidence(&self.cfg, &layout, bytes).map_err(Void::Evidence)?;
-        self.submit(model, &evidence)
+        self.submit_unguarded(model, &evidence)
     }
 }

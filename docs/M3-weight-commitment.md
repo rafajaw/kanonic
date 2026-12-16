@@ -49,7 +49,8 @@ committed hash at every load, and an opening made with it is bit-identical to on
 - **Every read** then fetches the groups covering the range, hashes each as its subtree of the file's tree, and compares
   it with its node. On a mismatch, an error or a reply of the wrong length it tries the next source. A file of one group
   or less is fetched whole and hashed. When no source serves a range that checks, the read unwinds with
-  `kanonic_load::files::Unavailable`: the referee could not rule (`SECURITY_CONSIDERATIONS.md` §4).
+  `kanonic_load::files::Unavailable`, which a ruling returns as `RefereeFailure::Unavailable`: the referee could not
+  rule (`SECURITY_CONSIDERATIONS.md` §4).
 - At K3.1 Pro the file is ~48 MB: 32 bytes per MiB of weights.
 - **A referee keeps the package** (`VerifiedFiles::first_load_kept`): `commit.json`, the nodes file, and every committed
   file that is not a weight shard (`config.json`, the index). A kept file is checked like a fetched one at every use,

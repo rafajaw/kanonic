@@ -31,10 +31,11 @@
 //!   exit 1  fraud ruled
 //!   exit 2  refused: malformed posts, usage, or a challenge the posts or the operator's data do not hold. Nothing was
 //!           judged
-//!   exit 3  this machine failed: the model's commitment does not check, evidence could not be built from its own
-//!           replay, or the transcript could not be written. Nothing was judged
+//!   exit 3  this machine failed: the model's commitment or config does not check, evidence could not be built from
+//!           its own replay, the referee could not rule, or the transcript could not be written. Nothing was judged
 //!   exit 4  the evidence is void: never a ruling, and the move stays owed
 //!   exit 5  no valid reveal from the operator's data: the request stays open and the embedder's deadline rules
+//!   exit 6  the referee's defect: an unexpected failure while ruling. Nothing was judged
 //! ```
 //!
 //! Run from the repository root.
@@ -140,9 +141,13 @@ fn decision_tree_dispute(
                 if let Some((layers, globals, half)) = game.needs() {
                     println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
                 }
-                if let Err(v) = game.submit_bytes(model, &bytes) {
-                    eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
-                    std::process::exit(4);
+                match game.submit_bytes(model, &bytes) {
+                    Err(f) => super::verify::exit_referee_failure(f),
+                    Ok(Err(v)) => {
+                        eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
+                        std::process::exit(4);
+                    }
+                    Ok(Ok(_)) => {}
                 }
                 transcript.extend_from_slice(&bytes);
             }
@@ -271,7 +276,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
     if let Some((layers, globals, half)) = game.needs() {
         println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
     }
-    match game.submit_bytes(&model, &bytes) {
+    match game.submit_bytes(&model, &bytes).unwrap_or_else(|f| super::verify::exit_referee_failure(f)) {
         Ok(outcome) => {
             // The score game as one transcript: the target (tag 2 and the claim's last pass), then the evidence.
             if let Some(path) = a.get("transcript") {
@@ -520,9 +525,13 @@ pub fn main() {
                 if let Some((layers, globals, half)) = game.needs() {
                     println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
                 }
-                if let Err(v) = game.submit_bytes(&model, &bytes) {
-                    eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
-                    std::process::exit(4);
+                match game.submit_bytes(&model, &bytes) {
+                    Err(f) => super::verify::exit_referee_failure(f),
+                    Ok(Err(v)) => {
+                        eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
+                        std::process::exit(4);
+                    }
+                    Ok(Ok(_)) => {}
                 }
                 transcript.extend_from_slice(&bytes);
             }

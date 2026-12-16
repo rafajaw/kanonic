@@ -263,8 +263,8 @@ fn lazy_experts_evict_by_count_and_match_an_uncached_decode() {
 /// **A lazy expert the store HAS but cannot read** (the referee's own files failing after the load,
 /// through a reader with no local path, so nothing is mapped) is the referee's failure: `mxfp4` unwinds with
 /// `Unavailable` naming the expert and the error, so the referee could not rule. A `None` there would become a string
-/// panic in the machine and a VOID at the referee. A name the store does not have is still `None`, and before
-/// the failure the same expert reads.
+/// panic in the machine: a defect at the referee (`Unexpected`), where it could not rule. A name the store does not
+/// have is still `None`, and before the failure the same expert reads.
 #[test]
 fn a_lazy_expert_that_cannot_be_read_is_unavailable_never_none() {
     use kanonic_load::files::{CheckpointFiles, Dir, Unavailable};

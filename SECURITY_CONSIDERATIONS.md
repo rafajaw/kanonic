@@ -41,10 +41,13 @@ Read with:
     value is compared, so evidence that is void is never ruled on, whatever value it would give. Forged evidence that
     also differs is void, never fraud. This is the only order the protocol fixes: it is between OUTCOMES. Which void
     reason is named (`Invalid`) is a hint, like a refusal's.
-- **The machine's domain:** evidence whose authenticated inputs fire one of the machine's assertions is **void**
-  (`Invalid::OutOfDomain`); a pre-state holding a stored key outside the §11 domain is refused when it is read, before
-  it is authenticated or used (`Invalid::PreState`), void the same way. A void changes nothing, and the move stays owed.
-  Void is never a ruling, for either side.
+- **The machine's domain:** every bound a party's value can reach is a typed refusal, checked before the operation it
+  bounds: a rule input outside the residual's 32-bit range (`Invalid::Inputs`, before any arithmetic); a pre-state
+  holding a stored key outside the §11 domain, or a convolution window base outside the AF1 range [−47, 17]
+  (`Invalid::PreState`, when it is read, before it is authenticated or used); a sampled draw past the 32-bit block
+  counter (`Invalid::OutOfDomain`, before the draw). Each is **void**: it changes nothing, and the move stays owed. Void
+  is never a ruling, for either side. The machine's internal assertions guard the machine itself: on the published
+  checkpoint no party's value reaches one, and one that fires is the referee's failure (§4), never a void.
 - **The referee's backend changes no outcome it signals a failure for.** A referee may run its rules on this CPU or on
   a GPU (`Model::set_backend`; `kanonic verify --gpu`):
   - the GPU's answer counts only when it is a ruling;
@@ -101,8 +104,8 @@ Everything else is trusted by configuration. The core does not check it again, a
 
   The machine's arithmetic is specified for checkpoints inside these bounds, and spec §11 states its bounds for
   them. It is not claimed total over every bf16 value: an internal assertion that an admitted checkpoint still
-  reaches stops the machine on that model, for every party alike. That is a property of the model you pinned, not an
-  input a counterparty supplies.
+  reaches stops the machine on that model, for every party alike (the referee's failure, `Unexpected`, §4). That is a
+  property of the model you pinned, not an input a counterparty supplies.
   The loader's per-row bias `i64` is a load-path expect, not a grid a rule reaches. The AttnRes score's division
   (`fx::div_rne_shift`) is exact with a zero numerator and with a negative shift (0 or ±1 where the scaled
   denominator reaches 2^128); a positive shift whose exact score leaves i64 is the spec §11 bound, not a value. If no
@@ -247,10 +250,12 @@ Scaled by that, its 1 M case would be ~0.5–1 min (derived).
 | what is missing | what the core does | the effect on the dispute |
 |---|---|---|
 | **memory** | The operating system kills the referee process, or an allocation failure aborts it. An abort is not a panic: it is not caught, and no `Invalid` is returned. | No ruling at all. |
-| **the piece** (storage) | `Invalid::Model`: void. | No ruling. The move stays owed. |
-| **the weights** (no source serves bytes that check against the model root) | The read unwinds with `kanonic_load::files::Unavailable`, through `adjudicate` and from a GPU's run alike: the referee **could not rule** (`kanonic verify` exits 3). Never a void: the evidence is not at fault. Never a ruling. | No ruling. Re-run it with other sources. |
-| **time** | The ruling is computed after your deadline. | Your silence rule decides. |
+| **the piece** (storage), or **the config** | The referee's model does not hold the rule's piece, or is of another config than the game's: the referee **could not rule** (`RefereeFailure::Unavailable`, `kanonic verify` exits 3). Never a void. | No ruling. Re-run it on a referee that holds the piece. |
+| **the weights** (no source serves bytes that check against the model root) | The read fails, in a GPU's run and the CPU's alike, and the referee returns `RefereeFailure::Unavailable`: it **could not rule** (`kanonic verify` exits 3). Never a void: the evidence is not at fault. Never a ruling. | No ruling. Re-run it with other sources. |
+| **time** | The ruling is computed after your deadline. | No ruling yet, and never the owing party's silence: a submission received in time keeps its receipt and the time it had left, and is ruled again (duty 5). |
 | **a working GPU** (driver error, device memory, another program holding it) | The GPU's run gives no ruling, so `adjudicate` discards it and runs the whole rule again on the CPU, from the evidence. | **The CPU's ruling or void**, exactly a CPU referee's. It costs the GPU's time up to the failure, plus the CPU's (§2.3). |
+| **threads** (the operating system refuses one) | The refused worker's share of the rule runs on the calling thread: the same values, more slowly. | The ruling, later (your window, duty 4). |
+| **a working referee** (an internal assertion fires, or another panic, in the referee's run: decoding the submission, sizing it, or the rule on the CPU) | The referee returns `RefereeFailure::Unexpected` (`kanonic verify` exits 6). No legitimate path leads here: it is a defect of the referee's release or of its machine. | No ruling, and no void. Hold the dispute (duty 17). |
 | **unwinding** (built with `panic = "abort"`) | `kanonic-dispute` does not compile: the build is refused, because a failure inside a rule's run would halt the process instead of being caught. | No such referee can be built. |
 
 **Every other row ends in no ruling, and no ruling is an escape.**
@@ -276,21 +281,26 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
    Set the parties' reveal and challenge windows separately (`docs/protocol.md`). A fetching referee's I/O deadline
    must also hold every source that fails before a healthy one answers (each is tried in turn), and a GPU referee's
    must hold a failed GPU run followed by the CPU's rerun of the whole rule (duty 6).
-5. **Never count a referee's failure as a party's silence.** A referee that crashes, runs out of memory or misses its
-   window has not ruled. Re-run the ruling elsewhere. Do not let it lapse the challenge, and do not let it convict the
-   claim. `kanonic verify` exits 0 (Refuted) or 1 (Fraud) for a ruling and 4 for a void; 2 (refused), 3 (could not
-   rule), 101 (a panic) and a killed process are no outcome at all (`docs/cli.md`, the exit table).
+5. **Never count a referee's failure as a party's silence.** A referee that could not rule, failed (exit 6), crashed,
+   ran out of memory or missed its window has not ruled. Keep the submission's exact bytes from its receipt (a digest
+   cannot be ruled again), and re-run the ruling elsewhere on them. Do not let it lapse the challenge, and do not let it
+   convict the claim: stop the owing party's clock while its move waits on a referee, and a retry never resets the
+   move's window (keep the time it had left). `kanonic verify` exits 0
+   (Refuted) or 1 (Fraud) for a ruling and 4 for a void; 2 (refused), 3 (could not rule), 6 (a referee defect),
+   101 (a panic) and a killed process are no outcome at all (`docs/cli.md`, the exit table).
 6. **Size a GPU referee for the CPU's rule too.** The referee chooses its backend: the CPU (its threads,
    `--threads N`), or a GPU (`Model::set_backend` with `kanonic_gpu::backend::GpuBackend`, `kanonic verify --gpu`).
    - Any failure of the GPU's run makes the CPU run the whole rule (§4). So a GPU referee needs the CPU referee's RAM
      (§2.3).
    - Its window must hold a failed GPU run followed by the CPU's.
-   - Never catch a ruling's panic yourself and call it a void: the core decides what is void.
+   - Never catch a ruling's panic yourself and call it a void: the core returns what is void, and its own failures,
+     typed.
 7. **Isolate each ruling:**
    - run it in its own process, with a memory limit below the machine's, so that an out-of-memory kills the ruling
      and nothing else on the machine;
-   - build with `panic = "unwind"`, Rust's default. Unwinding is how a void is caught, and how a failed GPU run is
-     handed to the CPU. `kanonic-dispute` refuses to compile with `panic = "abort"`.
+   - build with `panic = "unwind"`, Rust's default. Unwinding is how the referee's failure is returned instead of
+     halting the process, and how a failed GPU run is handed to the CPU. `kanonic-dispute` refuses to compile with
+     `panic = "abort"`.
 8. **Price the challenge:** a challenger bond, or a fee, that covers your referee's worst-case cost and the defender's
    reveals, forfeited on a Refuted ruling. Limit the concurrent disputes on one claim.
 9. **Make the weights available to your referees inside the window, from sources the operator does not control.**
@@ -320,12 +330,13 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
     is given to every challenger, and an MLA cache can be inverted back to its prompt.
 12. **Act on the outcome, never on its reason.** Your chain, your contracts and your referees branch only on:
     - whether a request is admitted, and whether a post is accepted;
-    - whether a move is ruled (Fraud or Refuted) or void.
+    - whether a move is ruled (Fraud or Refuted) or void, or the referee failed (`RefereeFailure`: could not rule, or
+      a defect, by its kind).
 
-    Never on a refusal's hint or on a void's reason (`Invalid`). Which failing rule is named is not specified when
-    several fail (§1), so two conforming implementations can name different rules for the same input: the core and
-    yours, a chain's referee and an off-chain checker. A bond, fee, penalty, deadline or message keyed to the hint turns
-    that difference into a disagreement between them.
+    Never on a refusal's hint, a void's reason (`Invalid`) or a failure's message. Which failing rule is named is not
+    specified when several fail (§1), so two conforming implementations can name different rules for the same input:
+    the core and yours, a chain's referee and an off-chain checker. A bond, fee, penalty, deadline or message keyed to
+    the hint turns that difference into a disagreement between them.
     - **If you implement these checks yourself** (a referee in another language, a contract), it must admit and refuse
       exactly what the core does. Test the posts against `spec/posts_vectors.json`: the accepted count, a refusal
       exactly where one is owed, completeness and `n`. A refused case's `causes` list EVERY rule that fails there: any
@@ -387,6 +398,19 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
       allowed)`, an ALLOWLIST (re-exported by `kanonic-api`): `&[]` for a person's text, `K31_TEMPLATE_TOKENS` for a
       template your own code rendered. Every control token you did not list is caught, the unnamed ones and any a
       later revision names included. A blocklist would pass the one you forgot.
+
+17. **Hold a dispute on a referee defect** (`RefereeFailure::Unexpected`, `kanonic verify` exit 6). It means an
+    unexpected failure while ruling: no legitimate path leads there, so it is a defect, never an outcome.
+    - At the FIRST 6, hold the dispute: stop both parties' clocks, keep both bonds locked and the claim unsettled.
+    - Confirm it on an independent referee: a clean CPU machine, the pinned build, verified inputs, and sources and
+      provisioning of its own (a shared bad configuration reproduces too). A failure there that is local is duty 5's
+      retry. A reproduced one is a defect: keep the dispute suspended until a release fixes it.
+    - Keep the pending submission's exact bytes (duty 5): only they can be ruled again after the repair.
+    - After the repair, rule those bytes from the saved state under the original pins, and apply the result once:
+      Fraud defeats the claim; Refuted ends this challenge; a void leaves the same move owed, with the time it had left
+      and no fresh window.
+
+    Who decides a suspension, and how, is your chain's.
 
 ## 6. What this file does not cover
 

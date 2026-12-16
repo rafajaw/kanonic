@@ -313,7 +313,7 @@ mod tests {
 
     /// A party's evidence sent as BYTES, after checking that the bytes ARE the evidence: their length is the game's
     /// derivation, they decode to it, and they encode back to themselves.
-    fn submit_as_bytes(g: &mut Game, model: &Model, ev: &Evidence) -> Result<Outcome, Void> {
+    fn submit_as_bytes(g: &mut Game, model: &Model, ev: &Evidence) -> Result<Result<Outcome, Void>, crate::adjudicate::RefereeFailure> {
         let bytes = crate::moves::encode_evidence(g.cfg(), ev).expect("a party's own evidence is canonical");
         assert_eq!(Some(bytes.len() as u64), g.evidence_len(), "the evidence's length is the game's derivation");
         let layout = g.evidence_layout().expect("evidence is awaited");
@@ -363,7 +363,10 @@ mod tests {
                         }
                         Move::Evidence(e) => {
                             transcript.extend_from_slice(&crate::moves::encode_evidence(g.cfg(), &e).expect("a party's own evidence is canonical"));
-                            submit_as_bytes(&mut g, model, &e).unwrap_or_else(|v| panic!("the challenger's evidence at {:?}: {v:?}", g.phase()));
+                            match submit_as_bytes(&mut g, model, &e) {
+                                Ok(Ok(_)) => {}
+                                other => panic!("the challenger's evidence at {:?}: {other:?}", g.phase()),
+                            }
                         }
                     }
                 }
@@ -410,7 +413,7 @@ mod tests {
                         }
                         Phase::AwaitEvidence { at } => {
                             let ev = evidence(&g, &model, &held).expect("the defender's evidence");
-                            assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Outcome::Refuted { trench: j, at }), "K = {k}, start {}, trench {j}: {at:?}", start.pos);
+                            assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Ok(Outcome::Refuted { trench: j, at })), "K = {k}, start {}, trench {j}: {at:?}", start.pos);
                             games += 1;
                         }
                         Phase::Ruled(_) => unreachable!("a ruled game is not played on"),
@@ -421,7 +424,7 @@ mod tests {
                         Ok(mut g) => {
                             assert_eq!(g.reveals(), 0);
                             let ev = evidence(&g, &model, &held).expect("the defender's evidence");
-                            assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Outcome::Refuted { trench: j, at: At::Token(p) }), "K = {k}, start {}: the token drawn at pass {p}", start.pos);
+                            assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Ok(Outcome::Refuted { trench: j, at: At::Token(p) })), "K = {k}, start {}: the token drawn at pass {p}", start.pos);
                             token_games += 1;
                         }
                         Err(e) => {
@@ -440,8 +443,8 @@ mod tests {
 
     /// **A referee whose model has a seed hook armed does not rule** (the hooks are public fields of the one
     /// build). A forced challenge of an honest trench is played to its rule point; unarmed, the referee refutes it (the
-    /// control); with a hook armed on the REFEREE's model, the submission unwinds with `Unavailable` naming the hook (the
-    /// referee could not rule), and the game is where it was: no ruling, neither the seeded one nor any other.
+    /// control); with a hook armed on the REFEREE's model, the submission returns `RefereeFailure::Unavailable` naming the
+    /// hook (the referee could not rule), and the game is where it was: no ruling, neither the seeded one nor any other.
     #[test]
     fn a_referee_with_a_seed_hook_armed_does_not_rule() {
         use kanonic_machine::model::{StateReadFault, WeightFault};
@@ -467,7 +470,7 @@ mod tests {
         };
         let ev = evidence(&g, &model, &held).expect("the defender's evidence");
         let mut control = g.clone();
-        assert_eq!(submit_as_bytes(&mut control, &model, &ev), Ok(Outcome::Refuted { trench: 1, at }), "the control: unarmed, the referee rules");
+        assert_eq!(submit_as_bytes(&mut control, &model, &ev), Ok(Ok(Outcome::Refuted { trench: 1, at })), "the control: unarmed, the referee rules");
         let kda = (0..model.cfg.num_hidden_layers).find(|&l| model.cfg.layer_kind(l) == kanonic_load::config::LayerKind::Kda).expect("a KDA layer");
         let arms: [(&str, &dyn Fn()); 2] = [
             ("fault", &|| *model.fault.borrow_mut() = Some(WeightFault { tensor: "model.layers.0.mlp.down_proj.weight".into(), row: 3, col: 5, delta: 900 })),
@@ -477,19 +480,86 @@ mod tests {
             arm();
             assert_eq!(model.armed_fault_hooks(), vec![name], "the premise: exactly {name} armed");
             let mut armed = g.clone();
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit_as_bytes(&mut armed, &model, &ev)));
+            let got = submit_as_bytes(&mut armed, &model, &ev);
             *model.fault.borrow_mut() = None;
             *model.state_read_fault.borrow_mut() = None;
             match got {
-                Ok(r) => panic!("{name} armed: the referee ruled ({r:?}); it must not rule at all"),
-                Err(p) => {
-                    let u = p.downcast_ref::<kanonic_load::files::Unavailable>().unwrap_or_else(|| panic!("{name} armed: unwound, but not with Unavailable"));
-                    assert!(u.0.contains(name), "{name} armed: the refusal names the hook: {}", u.0);
-                }
+                Err(crate::adjudicate::RefereeFailure::Unavailable(m)) => assert!(m.contains(name), "{name} armed: the refusal names the hook: {m}"),
+                other => panic!("{name} armed: {other:?}; owed Unavailable (the referee must not rule at all)"),
             }
             assert_eq!(armed.phase(), Phase::AwaitEvidence { at }, "{name} armed: the game is where it was");
         }
         assert!(model.armed_fault_hooks().is_empty(), "every hook disarmed after the test");
+    }
+
+    /// **A bug in the rule's run is the referee's failure, and the game waits** (`RefereeFailure::Unexpected`, the CLI's
+    /// exit 6). A bug is seeded inside every rule's run (`crate::adjudicate::seeded`): the evidence at a false challenge
+    /// of an honest trench, and at a forged claim's first difference, each returns `Unexpected`, no ruling and no void,
+    /// and the game's phase and owing party are unchanged. The bug removed, the SAME bytes to the SAME game rule:
+    /// Refuted, and Fraud.
+    #[test]
+    fn a_bug_in_the_rule_is_the_referees_failure_and_the_game_waits() {
+        use crate::adjudicate::{seeded, RefereeFailure};
+        let model = load_model_rooted();
+        let start = model.new_state();
+        let k = 4;
+        let r = run(&model, start.clone(), None, k, PROMPT, &|_, _| {});
+        let authorized = authorized_for(&r, &start);
+        // A false challenge of an honest trench: the first branch of every node.
+        let honest = stream_of(&model, &r, &r.posts);
+        let (at_start, digests) = trench_from(&model, &honest, 0, &start, 1).expect("the trench");
+        let prev = TrenchDigests::of_state(&at_start);
+        let held = Held { start: &at_start, prev: &prev, digests: &digests };
+        let mut refuted = Game::open(&honest, &TRUSTED, &model.cfg, &authorized, Target::Trench(1)).expect("a challenge opens");
+        while !matches!(refuted.phase(), Phase::AwaitEvidence { .. }) {
+            match refuted.phase() {
+                Phase::AwaitReveal { .. } => {
+                    let rev = defender_reveal(&refuted, &digests).expect("a reveal");
+                    reveal_as_bytes(&mut refuted, &rev).expect("an honest reveal authenticates");
+                }
+                Phase::AwaitPoint { .. } => refuted.point(0).expect("the first branch"),
+                p => panic!("the premise: no ruling before the evidence: {p:?}"),
+            }
+        }
+        let refuted_ev = evidence(&refuted, &model, &held).expect("the defender's evidence");
+        // A forged mid digest at trench 2: the honest challenger's play to its first difference.
+        let kda = (0..model.cfg.num_hidden_layers as u32).find(|&l| model.cfg.layer_kind(l as usize) == kanonic_load::config::LayerKind::Kda).expect("a KDA layer");
+        let mut def = kept(&r, k, 2);
+        forge(&mut def, Node::Mid(1, kda));
+        let forged = stream_of(&model, &r, &reposted(&r.posts, 2, &shape_of(&model, &r, k, 2), &def));
+        let own = replay_posts_kept(&model, forged.request(), forged.posts(), &start).expect("a replay").expect("the premise: the replay disagrees");
+        let mut fraud = Game::open(&forged, &TRUSTED, &model.cfg, &authorized, target_of(&own.divergence)).expect("the challenge opens");
+        let fraud_ev = loop {
+            match fraud.phase() {
+                Phase::AwaitReveal { .. } => {
+                    let rev = defender_reveal(&fraud, &def).expect("the defender's reveal");
+                    reveal_as_bytes(&mut fraud, &rev).expect("the defender's reveal authenticates");
+                }
+                Phase::Ruled(o) => panic!("the premise: no ruling before the evidence: {o:?}"),
+                _ => match challenger_move(&fraud, &model, &own).expect("the challenger's move") {
+                    Move::Point(i) => fraud.point(i).expect("a point"),
+                    Move::PointToken(p) => fraud.point_token(p).expect("a token finish"),
+                    Move::Evidence(e) => break e,
+                },
+            }
+        };
+        for (what, g, ev, fraud_owed) in [("a false challenge", &mut refuted, &refuted_ev, false), ("a forged claim's first difference", &mut fraud, &fraud_ev, true)] {
+            let (phase, owes) = (g.phase(), g.owes());
+            assert!(matches!(phase, Phase::AwaitEvidence { .. }) && owes == Some(Party::Challenger), "{what}: the premise: the evidence is owed");
+            seeded::PANIC.set(true);
+            let got = submit_as_bytes(g, &model, ev);
+            seeded::PANIC.set(false);
+            match got {
+                Err(RefereeFailure::Unexpected(m)) => assert!(m.contains("a seeded bug"), "{what}: the failure's hint: {m}"),
+                other => panic!("{what}: {other:?}; owed Unexpected"),
+            }
+            assert_eq!((g.phase(), g.owes()), (phase, owes), "{what}: the game waits where it was");
+            match submit_as_bytes(g, &model, ev) {
+                Ok(Ok(Outcome::Fraud { .. })) if fraud_owed => {}
+                Ok(Ok(Outcome::Refuted { .. })) if !fraud_owed => {}
+                other => panic!("{what}: the bug removed, the same evidence: {other:?}"),
+            }
+        }
     }
 
     /// Every fault is convicted by the library's own play, at its own place, in exactly ⌈depth / 4⌉ reveals.
@@ -831,7 +901,7 @@ mod tests {
         let before = g.phase();
         assert_eq!(g.point(0), Err(Refused::OutOfTurn), "a point while a reveal is awaited");
         assert_eq!(g.point_token(PROMPT as u64), Err(Refused::OutOfTurn), "a token finish while a reveal is awaited");
-        assert_eq!(g.submit(&model, &Evidence { inputs: Vec::new(), pre: None }), Err(Void::OutOfTurn), "evidence before a rule point");
+        assert_eq!(g.submit(&model, &Evidence { inputs: Vec::new(), pre: None }), Ok(Err(Void::OutOfTurn)), "evidence before a rule point");
         let rev = defender_reveal(&g, &digests).expect("a reveal");
         let mut bad = rev.clone();
         bad[0][0] ^= 1;
@@ -841,7 +911,7 @@ mod tests {
         g.reveal(&rev).expect("the honest reveal");
         let before = g.phase();
         assert_eq!(g.reveal(&rev), Err(Void::OutOfTurn), "a reveal while a point is awaited");
-        assert_eq!(g.submit(&model, &Evidence { inputs: Vec::new(), pre: None }), Err(Void::OutOfTurn), "evidence while a point is awaited");
+        assert_eq!(g.submit(&model, &Evidence { inputs: Vec::new(), pre: None }), Ok(Err(Void::OutOfTurn)), "evidence while a point is awaited");
         let Phase::AwaitPoint { branches } = g.phase() else { panic!("a point is awaited") };
         assert_eq!(g.point(branches.len()), Err(Refused::NotABranch { index: branches.len() }), "a point past the last branch");
         // A token finish: only at a pass of this trench that draws.
@@ -859,15 +929,19 @@ mod tests {
         let mut void = ev.clone();
         void.inputs[0].values[0] += 1;
         let before_t = t.phase();
-        assert!(matches!(t.submit(&model, &void), Err(Void::Evidence(Invalid::Path(_)))), "a changed value is void");
+        assert!(matches!(t.submit(&model, &void), Ok(Err(Void::Evidence(Invalid::Path(_))))), "a changed value is void");
         assert_eq!(t.phase(), before_t, "void evidence moves nothing");
         // A model of another config is not this game's referee, whatever it would compute.
         let other = crate::honest::load_model_dsa_rooted(Some(2));
-        assert_eq!(t.submit(&other, &ev), Err(Void::Evidence(Invalid::Model("not the config the game was opened under"))), "a model of another config");
+        assert_eq!(
+            t.submit(&other, &ev),
+            Err(crate::adjudicate::RefereeFailure::Unavailable("the referee's model is not of the config the game was opened under".into())),
+            "a model of another config: the referee could not rule"
+        );
         assert_eq!(t.phase(), before_t, "nothing moved");
-        assert_eq!(t.submit(&model, &ev), Ok(Outcome::Refuted { trench: 1, at: At::Token(2) }), "the honest evidence rules");
+        assert_eq!(t.submit(&model, &ev), Ok(Ok(Outcome::Refuted { trench: 1, at: At::Token(2) })), "the honest evidence rules");
         // After the ruling every move is refused.
-        assert_eq!(t.submit(&model, &ev), Err(Void::OutOfTurn));
+        assert_eq!(t.submit(&model, &ev), Ok(Err(Void::OutOfTurn)));
         assert_eq!(t.reveal(&rev), Err(Void::OutOfTurn));
         assert_eq!(t.point(0), Err(Refused::OutOfTurn));
         assert_eq!(t.point_token(2), Err(Refused::OutOfTurn));
@@ -881,9 +955,9 @@ mod tests {
         let Phase::AwaitEvidence { at } = g.phase() else { panic!("a rule point") };
         assert_eq!(g.point_token(2), Err(Refused::OutOfTurn), "a token finish at a rule point");
         let honest = evidence(&g, &model, &held).expect("evidence");
-        assert!(matches!(g.submit(&model, &ev), Err(Void::Evidence(_))), "the token's evidence at {at:?} is void");
+        assert!(matches!(g.submit(&model, &ev), Ok(Err(Void::Evidence(_)))), "the token's evidence at {at:?} is void");
         assert_eq!(g.phase(), Phase::AwaitEvidence { at }, "void evidence moves nothing");
-        assert_eq!(g.submit(&model, &honest), Ok(Outcome::Refuted { trench: 1, at }));
+        assert_eq!(g.submit(&model, &honest), Ok(Ok(Outcome::Refuted { trench: 1, at })));
         eprintln!("refused and void moves change nothing");
     }
 
@@ -920,7 +994,7 @@ mod tests {
         let bytes = evidence_bytes(&g, model, &held).expect("the honest evidence");
         assert_eq!(Some(bytes.len() as u64), g.evidence_len());
         // The premise of everything below: these bytes rule, and refute.
-        assert!(matches!(g.clone().submit_bytes(model, &bytes), Ok(Outcome::Refuted { .. })), "{target:?}: the honest bytes");
+        assert!(matches!(g.clone().submit_bytes(model, &bytes), Ok(Ok(Outcome::Refuted { .. }))), "{target:?}: the honest bytes");
         (g, bytes)
     }
 
@@ -963,7 +1037,7 @@ mod tests {
             }
             for other in others {
                 let mut h = g.clone();
-                assert_eq!(h.submit_bytes(&model, &other), Err(Void::Length { want, got: other.len() as u64 }), "{target:?}: {} bytes for {want}", other.len());
+                assert_eq!(h.submit_bytes(&model, &other), Ok(Err(Void::Length { want, got: other.len() as u64 })), "{target:?}: {} bytes for {want}", other.len());
                 assert_eq!(h.phase(), g.phase(), "{target:?}: nothing moved");
                 refused += 1;
             }
@@ -982,7 +1056,7 @@ mod tests {
         assert_eq!(g.phase(), before, "nothing moved");
         g.reveal_bytes(&rev).expect("the honest reveal");
         assert_eq!(g.reveal_bytes(&rev), Err(Void::OutOfTurn), "a reveal while a point is awaited");
-        assert_eq!(g.submit_bytes(&model, &[]), Err(Void::OutOfTurn), "evidence while a point is awaited");
+        assert_eq!(g.submit_bytes(&model, &[]), Ok(Err(Void::OutOfTurn)), "evidence while a point is awaited");
         eprintln!("{refused} strings of another length refused, each for its length");
     }
 
@@ -1030,7 +1104,7 @@ mod tests {
                 let mut flipped = bytes.clone();
                 flipped[byte] ^= bit;
                 let got = g.clone().submit_bytes(&model, &flipped);
-                assert!(matches!(got, Err(Void::Evidence(_))), "{target:?}: bit {bit:#04x} of byte {byte} of {}: {got:?}", bytes.len());
+                assert!(matches!(got, Ok(Err(Void::Evidence(_)))), "{target:?}: bit {bit:#04x} of byte {byte} of {}: {got:?}", bytes.len());
                 flips += 1;
             }
         }
@@ -1083,9 +1157,16 @@ mod tests {
         for (what, stream, def, at, kind) in &games {
             let (outcome, game, transcript) = play_recorded(&model, stream, &none, &model.new_state(), def);
             assert_eq!(outcome, Outcome::Fraud { trench: game.trench(), at: *at, what: kind }, "{what}: the game's own ruling");
-            let need = needs(stream, &TRUSTED, &model.cfg, &none, &transcript).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let need = needs(stream, &TRUSTED, &model.cfg, &none, &transcript).expect("the referee does not fail").unwrap_or_else(|e| panic!("{what}: {e:?}"));
             let piece = piece_of(&need);
             let referee = holding(piece);
+            if verified == 0 {
+                // A bug inside the rule's run: the transcript's referee fails (`Unexpected`), and rules once it is gone.
+                crate::adjudicate::seeded::PANIC.set(true);
+                let got = verify(stream, &TRUSTED, &model.cfg, &none, &referee, &transcript);
+                crate::adjudicate::seeded::PANIC.set(false);
+                assert!(matches!(got, Err(crate::adjudicate::RefereeFailure::Unexpected(_))), "{what}: a bug in the rule: {got:?}");
+            }
             // The referee holds its rule's part and no other global.
             let held = |name: &str| referee.weights.tensors.contains_key(name);
             match piece {
@@ -1099,8 +1180,8 @@ mod tests {
                 }
                 _ => {}
             }
-            assert_eq!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &transcript), Ok(outcome), "{what}: a third party holding {piece:?} alone");
-            // A referee holding another piece rules nothing (the position's rule needs none).
+            assert_eq!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &transcript), Ok(Ok(outcome)), "{what}: a third party holding {piece:?} alone");
+            // A referee holding another piece could not rule (the position's rule needs none).
             if need.1 != Globals::None || need.2.is_some() {
                 let other = match piece {
                     Piece::Head => Piece::EmbedRow(0),
@@ -1108,24 +1189,24 @@ mod tests {
                     _ => Piece::Head,
                 };
                 let got = verify(stream, &TRUSTED, &model.cfg, &none, &holding(other), &transcript);
-                assert!(matches!(got, Err(TranscriptVoid::Move(Void::Evidence(Invalid::Model(_))))), "{what}: a third party holding {other:?}: {got:?}");
+                assert!(matches!(got, Err(crate::adjudicate::RefereeFailure::Unavailable(_))), "{what}: a third party holding {other:?}: {got:?}");
             }
             // A transcript that does not replay exactly is void. One byte short, one byte long:
             let short = verify(stream, &TRUSTED, &model.cfg, &none, &referee, &transcript[..transcript.len() - 1]);
-            assert!(matches!(short, Err(TranscriptVoid::Short) | Err(TranscriptVoid::Move(Void::Length { .. }))), "{what}: one byte short: {short:?}");
+            assert!(matches!(short, Ok(Err(TranscriptVoid::Short)) | Ok(Err(TranscriptVoid::Move(Void::Length { .. })))), "{what}: one byte short: {short:?}");
             let long = verify(stream, &TRUSTED, &model.cfg, &none, &referee, &[transcript.clone(), vec![0]].concat());
-            assert!(matches!(long, Err(TranscriptVoid::Move(Void::Length { .. }))), "{what}: one byte long: {long:?}");
+            assert!(matches!(long, Ok(Err(TranscriptVoid::Move(Void::Length { .. })))), "{what}: one byte long: {long:?}");
             // a tag that is neither a trench nor a token; another trench's target; one bit of the first move after it.
             let mut bad = transcript.clone();
             bad[0] = 2;
-            assert_eq!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &bad), Err(TranscriptVoid::Tag), "{what}: a tag of 2");
+            assert_eq!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &bad), Ok(Err(TranscriptVoid::Tag)), "{what}: a tag of 2");
             let mut bad = transcript.clone();
             bad[1] ^= 0x40;
-            assert!(matches!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &bad), Err(TranscriptVoid::Refused(Refused::Target(_)))), "{what}: a target the posts do not hold");
+            assert!(matches!(verify(stream, &TRUSTED, &model.cfg, &none, &referee, &bad), Ok(Err(TranscriptVoid::Refused(Refused::Target(_))))), "{what}: a target the posts do not hold");
             let mut bad = transcript.clone();
             bad[crate::transcript::CHOICE_BYTES] ^= 1;
             let got = verify(stream, &TRUSTED, &model.cfg, &none, &referee, &bad);
-            assert!(matches!(got, Err(TranscriptVoid::Move(Void::Reveal)) | Err(TranscriptVoid::Move(Void::Evidence(_)))), "{what}: one bit of its first move: {got:?}");
+            assert!(matches!(got, Ok(Err(TranscriptVoid::Move(Void::Reveal))) | Ok(Err(TranscriptVoid::Move(Void::Evidence(_))))), "{what}: one bit of its first move: {got:?}");
             verified += 1;
         }
         // A REFUTED game is a transcript too: a false challenge of an honest trench, answered by the defender.
@@ -1153,8 +1234,8 @@ mod tests {
                 Phase::Ruled(_) => unreachable!("no evidence was submitted"),
             }
         };
-        let need = needs(&stream, &TRUSTED, &model.cfg, &none, &transcript).expect("the transcript's needs");
-        assert_eq!(verify(&stream, &TRUSTED, &model.cfg, &none, &holding(piece_of(&need)), &transcript), Ok(Outcome::Refuted { trench: 1, at }), "a refuted challenge's transcript");
+        let need = needs(&stream, &TRUSTED, &model.cfg, &none, &transcript).expect("the referee does not fail").expect("the transcript's needs");
+        assert_eq!(verify(&stream, &TRUSTED, &model.cfg, &none, &holding(piece_of(&need)), &transcript), Ok(Ok(Outcome::Refuted { trench: 1, at })), "a refuted challenge's transcript");
         assert!(verified >= 9, "the premise: {verified} games");
         assert!(rows_held >= 1 && heads_held >= 1, "the premise: {rows_held} games ruled by one embedding row, {heads_held} by the head");
         eprintln!("{verified} transcripts replay to their game's ruling under a referee holding one piece; every altered one is void");

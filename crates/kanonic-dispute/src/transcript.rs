@@ -14,8 +14,12 @@
 //! needs ([`needs`]) replays the transcript ([`verify`]) and reads the game's own ruling: a transcript that ends in
 //! fraud is a portable proof that the claim is false. Its reveals need no signature: a reveal that recomputes the
 //! posted root is an opening of what the operator posted, whoever relays it. A transcript that does not replay
-//! exactly (a void move, a move out of turn, bytes left over or missing) is void, never a ruling.
+//! exactly (a void move, a move out of turn, bytes left over or missing) is void, never a ruling. The referee's own
+//! failure ([`RefereeFailure`]: it could not rule, or an unexpected unwind) is neither: the verifiers and the
+//! preflights here return `Result<Result<_, TranscriptVoid>, RefereeFailure>`, and the same bytes go to a referee that
+//! can rule.
 
+use crate::adjudicate::{run_guarded, RefereeFailure};
 use crate::game::{Game, Outcome, Phase, Refused, Target, Void};
 use crate::posts::PostStream;
 use crate::start_roots::AuthorizedStartRoots;
@@ -185,13 +189,24 @@ pub fn needs_decision(
     cfg: &K3Config,
     authorized: &AuthorizedStartRoots,
     bytes: &[u8],
-) -> Result<(Vec<usize>, Globals, Option<LayerHalf>), TranscriptVoid> {
-    needs_decision_with_size(stream, model_root, cfg, authorized, bytes).map(|(layers, globals, half, _, _)| (layers, globals, half))
+) -> Result<Result<(Vec<usize>, Globals, Option<LayerHalf>), TranscriptVoid>, RefereeFailure> {
+    needs_decision_with_size(stream, model_root, cfg, authorized, bytes).map(|r| r.map(|(layers, globals, half, _, _)| (layers, globals, half)))
 }
 
 /// [`needs_decision`], and the last move's exact size: the piece, the evidence's byte length and the bytes left. A
 /// verifier compares the last two BEFORE it loads anything (the size was checked only after the model).
 pub fn needs_decision_with_size(
+    stream: &crate::posts::DecisionStream,
+    model_root: &[u8; 32],
+    cfg: &K3Config,
+    authorized: &AuthorizedStartRoots,
+    bytes: &[u8],
+) -> Result<Result<(Vec<usize>, Globals, Option<LayerHalf>, u64, usize), TranscriptVoid>, RefereeFailure> {
+    run_guarded(|| size_decision_needs(stream, model_root, cfg, authorized, bytes))
+}
+
+/// [`needs_decision_with_size`] inside its guard.
+fn size_decision_needs(
     stream: &crate::posts::DecisionStream,
     model_root: &[u8; 32],
     cfg: &K3Config,
@@ -228,28 +243,36 @@ pub fn verify_decision(
     authorized: &AuthorizedStartRoots,
     model: &Model,
     bytes: &[u8],
-) -> Result<Outcome, TranscriptVoid> {
-    verify_marker("VERIFY_ADJUDICATION");
-    match bytes.first() {
-        Some(2) => {
-            let (p, evidence) = take_score_target(bytes)?;
-            let mut game = crate::game::ScoreGame::open(stream, model_root, cfg, authorized).map_err(TranscriptVoid::Refused)?;
-            if p != score_pass(&game) {
-                return Err(TranscriptVoid::Refused(Refused::Target(Target::Score(p))));
+) -> Result<Result<Outcome, TranscriptVoid>, RefereeFailure> {
+    run_guarded(|| {
+        verify_marker("VERIFY_ADJUDICATION");
+        match bytes.first() {
+            Some(2) => {
+                let (p, evidence) = take_score_target(bytes)?;
+                let mut game = crate::game::ScoreGame::open(stream, model_root, cfg, authorized).map_err(TranscriptVoid::Refused)?;
+                if p != score_pass(&game) {
+                    return Err(TranscriptVoid::Refused(Refused::Target(Target::Score(p))));
+                }
+                game.submit_bytes_unguarded(model, evidence).map_err(TranscriptVoid::Move)
             }
-            game.submit_bytes(model, evidence).map_err(TranscriptVoid::Move)
+            _ => {
+                let (mut game, evidence) = replay_decision_trench(stream, model_root, cfg, authorized, bytes)?;
+                game.submit_bytes_unguarded(model, evidence).map_err(TranscriptVoid::Move)
+            }
         }
-        _ => {
-            let (mut game, evidence) = replay_decision_trench(stream, model_root, cfg, authorized, bytes)?;
-            game.submit_bytes(model, evidence).map_err(TranscriptVoid::Move)
-        }
-    }
+    })
 }
 
 /// What a referee must hold to rule on this transcript: the layers, whether the globals, and which half
 /// ([`Game::needs`]). The moves are replayed up to the evidence, which is not read. Loads nothing.
-pub fn needs(stream: &PostStream, model_root: &[u8; 32], cfg: &K3Config, authorized: &AuthorizedStartRoots, bytes: &[u8]) -> Result<(Vec<usize>, Globals, Option<LayerHalf>), TranscriptVoid> {
-    needs_with_size(stream, model_root, cfg, authorized, bytes).map(|(layers, globals, half, _, _)| (layers, globals, half))
+pub fn needs(
+    stream: &PostStream,
+    model_root: &[u8; 32],
+    cfg: &K3Config,
+    authorized: &AuthorizedStartRoots,
+    bytes: &[u8],
+) -> Result<Result<(Vec<usize>, Globals, Option<LayerHalf>), TranscriptVoid>, RefereeFailure> {
+    needs_with_size(stream, model_root, cfg, authorized, bytes).map(|r| r.map(|(layers, globals, half, _, _)| (layers, globals, half)))
 }
 
 /// [`needs`], and the last move's exact size: the piece, the evidence's byte length and the bytes left. A verifier
@@ -260,20 +283,31 @@ pub fn needs_with_size(
     cfg: &K3Config,
     authorized: &AuthorizedStartRoots,
     bytes: &[u8],
-) -> Result<(Vec<usize>, Globals, Option<LayerHalf>, u64, usize), TranscriptVoid> {
-    verify_marker("VERIFY_PREFLIGHT");
-    let (game, rest) = replay(stream, model_root, cfg, authorized, bytes)?;
-    let expected = awaited_evidence_len(game.evidence_len(), rest.len())?;
-    let (layers, globals, half) = game.needs().expect("the replay stops where evidence is awaited");
-    Ok((layers, globals, half, expected, rest.len()))
+) -> Result<Result<(Vec<usize>, Globals, Option<LayerHalf>, u64, usize), TranscriptVoid>, RefereeFailure> {
+    run_guarded(|| {
+        verify_marker("VERIFY_PREFLIGHT");
+        let (game, rest) = replay(stream, model_root, cfg, authorized, bytes)?;
+        let expected = awaited_evidence_len(game.evidence_len(), rest.len())?;
+        let (layers, globals, half) = game.needs().expect("the replay stops where evidence is awaited");
+        Ok((layers, globals, half, expected, rest.len()))
+    })
 }
 
-/// **The ruling of a transcript**, by a referee holding `model` (what [`needs`] names). `Ok` is the game's own ruling;
-/// anything else is void.
-pub fn verify(stream: &PostStream, model_root: &[u8; 32], cfg: &K3Config, authorized: &AuthorizedStartRoots, model: &Model, bytes: &[u8]) -> Result<Outcome, TranscriptVoid> {
-    verify_marker("VERIFY_ADJUDICATION");
-    let (mut game, evidence) = replay(stream, model_root, cfg, authorized, bytes)?;
-    game.submit_bytes(model, evidence).map_err(TranscriptVoid::Move)
+/// **The ruling of a transcript**, by a referee holding `model` (what [`needs`] names). `Ok(Ok(_))` is the game's own
+/// ruling; `Ok(Err(_))` is void; `Err(_)` is the referee's failure, which judges nothing.
+pub fn verify(
+    stream: &PostStream,
+    model_root: &[u8; 32],
+    cfg: &K3Config,
+    authorized: &AuthorizedStartRoots,
+    model: &Model,
+    bytes: &[u8],
+) -> Result<Result<Outcome, TranscriptVoid>, RefereeFailure> {
+    run_guarded(|| {
+        verify_marker("VERIFY_ADJUDICATION");
+        let (mut game, evidence) = replay(stream, model_root, cfg, authorized, bytes)?;
+        game.submit_bytes_unguarded(model, evidence).map_err(TranscriptVoid::Move)
+    })
 }
 
 #[cfg(test)]

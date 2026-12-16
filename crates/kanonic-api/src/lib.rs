@@ -32,6 +32,15 @@
 //! - **A game as one artifact** ([`transcript`]): its target and its moves' bytes in order, with no length anywhere. A
 //!   third party holding the posts and the one piece of the model the last move needs ([`transcript::needs`]) replays
 //!   it ([`transcript::verify`]) and reads the game's own ruling.
+//! - **The referee's own failure** ([`RefereeFailure`]). Every function that rules returns
+//!   `Result<Result<_, void>, RefereeFailure>`: both games' `submit` and `submit_bytes`, [`adjudicate_score`] and the
+//!   transcript verifiers; `Ok` is the game's answer, a ruling or a void. The transcript preflights
+//!   ([`transcript::needs`] and its siblings) return the same outer layer; their `Ok` is what the rule needs (the piece,
+//!   and the sizes in the sized forms) or a void, never a ruling. `Err` judges nothing:
+//!   [`RefereeFailure::Unavailable`] when the referee could not rule (its sources, the piece or config its model
+//!   holds), [`RefereeFailure::Unexpected`] when an unwind escaped the referee's run (a defect: no legitimate path leads
+//!   there). Either way the game is unchanged and the same bytes go to a referee that can rule
+//!   (`SECURITY_CONSIDERATIONS.md` §4, §5).
 //!
 //! # The embedder's duties (none of them is enforced here)
 //!
@@ -47,8 +56,8 @@
 //!   `kanonic verify --weights`), keeping the model's package and small files, checked at every use
 //!   (`VerifiedFiles::first_load_kept`). A model over a packed checkpoint reads routed experts on demand, during the
 //!   ruling.
-//!   When no source serves bytes that check, the ruling unwinds with `kanonic_load::files::Unavailable`: the referee
-//!   could not rule, which is neither a ruling nor a void (`SECURITY_CONSIDERATIONS.md` §4, §5). The sources are the
+//!   When no source serves bytes that check during a ruling, the ruling returns [`RefereeFailure::Unavailable`] (a
+//!   load unwinds with `kanonic_load::files::Unavailable`): the referee could not rule, which is neither a ruling nor a void (`SECURITY_CONSIDERATIONS.md` §4, §5). The sources are the
 //!   embedder's, and this repository opens no network connection. A source may be anyone, since it can only fail; but
 //!   a party that is the only source can withhold the piece its fraud is at (§5, duty 9).
 //! - **The medium.** The posts are stored, ordered and addressed by the embedder. The game reads the accepted posts
@@ -76,7 +85,7 @@
 //!   ([`Model::backend_run`] says which path decided). Size a GPU referee for the CPU's rule as well
 //!   (`SECURITY_CONSIDERATIONS.md` §4, §5).
 //! - **Outcomes, not reasons.** Branch only on an outcome: a request admitted or refused, a post accepted or refused,
-//!   a move ruled ([`game::Outcome`]) or void. A refusal ([`Refusal`]) carries a hint naming one failing rule, and a
+//!   a move ruled ([`game::Outcome`]) or void, or the referee's failure ([`RefereeFailure`], its kind, never its text). A refusal ([`Refusal`]) carries a hint naming one failing rule, and a
 //!   void its reason ([`Invalid`]); which one, when several apply, is not specified (spec §8.4, §8.5, §8.7), so
 //!   another conforming implementation may name another. Never key a bond, fee, penalty or deadline to either
 //!   (`SECURITY_CONSIDERATIONS.md` §1, §5 duty 12).
@@ -100,7 +109,7 @@
 
 use std::path::PathBuf;
 
-pub use kanonic_dispute::adjudicate::{adjudicate_score, Evidence, InputLeaf, Invalid, PreState};
+pub use kanonic_dispute::adjudicate::{adjudicate_score, Evidence, InputLeaf, Invalid, PreState, RefereeFailure};
 pub use kanonic_dispute::posts::{DecisionPost, DecisionStream};
 pub use kanonic_dispute::request::{
     get_first_control_token, has_control_tokens, is_control_token, verify_decision_request, ControlKind, ControlToken, DecisionRequest,

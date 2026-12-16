@@ -459,8 +459,9 @@ fn an_unwritable_keep_directory_or_a_lying_source_keeps_nothing_wrong() {
 
 /// **A first load that fails unwinds with `Unavailable`** (the referee could not rule) and leaves the
 /// process's package cache usable. A referee that keeps running and tries again (`SECURITY_CONSIDERATIONS.md` §4) gets
-/// `Unavailable` again, never another payload: a failure that unwound while the cache's lock was held would poison
-/// it, so every later load would panic with a string, which the referee's catch reads as a VOID.
+/// `Unavailable` again, never another payload: a failure that unwound while the cache's lock was held would poison it,
+/// so every later load would panic with a string: a raw panic outside any ruling (a load runs before the guard; exit
+/// 101 in `verify`), where the referee could not rule.
 #[test]
 fn a_failed_first_load_leaves_the_next_one_unavailable_not_poisoned() {
     let root = kanonic_dispute::honest::repo_root().join("out");

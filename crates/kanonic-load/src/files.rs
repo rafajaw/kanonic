@@ -63,8 +63,9 @@ impl CheckpointFiles for Dir {
 
 /// **The referee could not rule**: no source served a byte range of the committed weights so that it
 /// checked against the committed hashes. It is a failure of the referee's own sources, never of the evidence: the
-/// reader unwinds with this payload (`std::panic::panic_any`), the referee's catch hands it on instead of voiding, and
-/// the game is unchanged. The string names the file, the range and what each source did.
+/// reader unwinds with this payload (`std::panic::panic_any`), the referee returns it typed by this payload's type
+/// (`RefereeFailure::Unavailable` in `kanonic-dispute`), and the game is unchanged. The string names the file, the
+/// range and what each source did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unavailable(pub String);
 

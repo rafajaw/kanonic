@@ -258,7 +258,8 @@ impl WeightStore {
     ///
     /// A lazy operand the store HAS but cannot read or decode (the referee's own files failing after the load) is the
     /// referee's failure, never the evidence's: it unwinds with [`crate::files::Unavailable`], so the referee could not
-    /// rule. Read as `None`, it would become a string panic in the machine and a VOID at the referee.
+    /// rule. Read as `None`, it would become a string panic in the machine: a defect at the referee, where it could not
+    /// rule.
     pub fn mxfp4(&self, name: &str) -> Option<Rc<Mxfp4Tensor>> {
         if let Some(Operand::Mxfp4(t)) = self.tensors.get(name) {
             return Some(Rc::clone(t));

@@ -22,7 +22,8 @@ an operator keeps.
 | 3 | **this machine failed**: the model (its directory, commitment or weights) could not be loaded, fetched or checked; a device (its PTX, test vectors or card) could not be opened or qualified; memory; an output could not be written; evidence could not be built | yes: run it again, elsewhere if need be. For `verify`, COULD NOT RULE |
 | 4 | **void** (`verify`, `dispute`): the transcript or the evidence does not count. Never a ruling: the move stays owed | no: the move is still owed |
 | 5 | **no valid reveal** (`dispute`): the defender cannot reveal from the operator's data | yes: the request stays open; the claim loses only if the embedder's deadline passes with no valid reveal |
-| 101 | a panic: a defect, or a failure no row covers (a `config.json` the loader refuses, below) | yes |
+| 6 | **referee defect** (`verify`, `dispute`): an unexpected failure while ruling (an internal assertion, a bug). No legitimate path leads here | yes: hold the dispute and confirm on an independent CPU referee (SECURITY_CONSIDERATIONS.md §5, duty 17) |
+| 101 | a panic outside a ruling: a defect, or a failure no row covers | yes |
 
 A process the operating system kills (out of memory) has no exit code of its own: nothing was decided. The machine's
 own tools in `kanonic-tools` (`fixture`, `lutgen`, `dump`, `layer`, `stream`) run on their operator's own files: one
@@ -89,8 +90,8 @@ Every argument is a `--name value` pair (after the subcommand's positional argum
 - **Weights that do not load are this machine's failure, not a crash.** `verify` loads its piece through `kanonic-api`: weights
   outside the load bound, weight files that do not parse, or fetched files that do not match the trusted root are
   "could not rule" (exit 3), never a panic. A `config.json` the loader refuses, in your own model directory or the
-  pinned model's own, is not covered: `verify`, `challenge` and `check-tokens` stop on it with a panic (exit 101)
-  before the model loads. It is a trusted input (SECURITY_CONSIDERATIONS.md §1.1).
+  pinned model's own, stops the commands that admit posts (`verify`, `challenge`, `check-tokens`, `dispute`) and
+  `start-root` with exit 3 before the model loads (this machine failed). It is a trusted input (SECURITY_CONSIDERATIONS.md §1.1).
 
 ## A GPU: `--gpu` and `--gpu-test-vectors`
 

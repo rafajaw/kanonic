@@ -113,7 +113,7 @@ fn claim_dispute_and_verify_through_the_api_alone() {
                     let bytes = moves::encode_evidence(g.cfg(), &e).expect("a party's own evidence is canonical");
                     let needs = Needs::from(g.needs().expect("evidence is awaited"));
                     let held = load_verifier_model(&paths(), &needs).expect("the referee's model");
-                    g.submit_bytes(&held, &bytes).expect("the evidence authenticates");
+                    g.submit_bytes(&held, &bytes).expect("the referee does not fail").expect("the evidence authenticates");
                     record.extend_from_slice(&bytes);
                     referee = Some((needs, held));
                 }
@@ -126,8 +126,8 @@ fn claim_dispute_and_verify_through_the_api_alone() {
         matches!(outcome, Outcome::Fraud { trench: 2, at: kanonic_api::game::At::Node(Node::Mid(_, 1)), .. }),
         "the false claim is convicted at layer 1's mid digest: {outcome:?}"
     );
-    assert_eq!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &piece, &record), Ok(outcome), "the transcript replays to the game's ruling");
-    assert!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &piece, &record[..record.len() - 1]).is_err(), "one byte short rules nothing");
+    assert_eq!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &piece, &record), Ok(Ok(outcome)), "the transcript replays to the game's ruling");
+    assert!(matches!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &piece, &record[..record.len() - 1]), Ok(Err(_))), "one byte short is void");
 
     // The honest claim at the same trench: its defender answers from its kept trench, and is refuted by nothing.
     let (at_start, digests) = trench_from(&model, &honest, 0, &start, 2).expect("the defender's replay");
@@ -145,7 +145,7 @@ fn claim_dispute_and_verify_through_the_api_alone() {
                 let ev = evidence(&g, &model, &Held { start: &at_start, prev: &prev, digests: &digests }).unwrap_or_else(|| panic!("the defender's evidence at {at:?}"));
                 let bytes = moves::encode_evidence(g.cfg(), &ev).expect("a party's own evidence is canonical");
                 let held = load_verifier_model(&paths(), &Needs::from(g.needs().expect("evidence is awaited"))).expect("the referee's model");
-                g.submit_bytes(&held, &bytes).expect("the evidence authenticates");
+                g.submit_bytes(&held, &bytes).expect("the referee does not fail").expect("the evidence authenticates");
             }
             Phase::Ruled(o) => break o,
         }

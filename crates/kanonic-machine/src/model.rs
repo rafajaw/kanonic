@@ -1644,8 +1644,10 @@ impl Model {
     /// **The DSA indexer's key for one pass** (spec §6.5): `k_I = LayerNorm(W_k·x)`, then CHECKED against the §11
     /// domain before it enters the state ([`crate::ops::dsa_key_checked`]). ONE implementation: [`Model::mla_step`] (a
     /// full pass) and [`Model::layer_attn_state`] (a replay's state-only pass) both append through it. The check is the
-    /// scorer's own for this key, made where the key is made: a state-only pass scores nothing, and whether evidence is
-    /// void must not depend on which of the two a referee ran (spec §8.7, "The domain").
+    /// scorer's own for this key, made where the key is made: a state-only pass scores nothing, and what a referee
+    /// returns must not depend on which of the two it ran. On the published checkpoint a computed key stays inside the
+    /// domain (an internal invariant, spec §11), and one outside it would be the referee's failure in both; a STORED
+    /// one is refused when the pre-state is read (spec §8.7, "The domain").
     fn dsa_key(&self, pre: &str, xa: &Af1, heads: usize, d: usize, sites: &mut Sites) -> Vec<i32> {
         let kraw = self.dots_bf16(&format!("{pre}indexer.wk.weight"), xa);
         self.make_dsa_key(pre, &kraw, heads, d, sites)
@@ -2896,10 +2898,11 @@ impl Model {
     ///   layer, the indexer key ([`Model::dsa_key`]). The query, the scoring, the selection, the attention set's k/v, the
     ///   attention core, `o_proj` and the residual are not computed: they feed only the pass's output.
     ///
-    /// **Its void set is the full half's** (spec §8.7): of the assertions in the code it skips, only the §11 domain of
-    /// the key appended at the pass can be reached from authenticated inputs (a stored KF19 key reaches `2^22`, the
-    /// domain is `2^21` at K3.1's 32 × 128), and [`Model::dsa_key`] checks it at append in both paths. Every other one
-    /// is fixed by the config's shapes or bounded by the formats of the normed input and the cache.
+    /// **Its outcomes are the full half's** (spec §8.7): of the assertions in the code it skips, only the §11 domain of
+    /// the key appended at the pass depends on the data (a KF19 value reaches 4,194,176, just below `2^22`; the domain
+    /// is `2^21` at K3.1's 32 × 128; on the published checkpoint a computed key stays inside it), and
+    /// [`Model::dsa_key`] checks it at append in both paths, so both stop alike. Every other one is fixed by the
+    /// config's shapes or bounded by the formats of the normed input and the cache.
     pub fn layer_attn_state(&self, l: usize, p: &[i64], b_list: &[Vec<i64>], st_layer: &mut LayerState, sites: &mut Sites) {
         if !matches!(self.cfg.layer_kind(l), LayerKind::Mla) {
             let (mut p, mut b_list) = (p.to_vec(), b_list.to_vec());

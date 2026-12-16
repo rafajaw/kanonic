@@ -154,22 +154,24 @@ impl MachinePaths {
     }
 
     /// The machine's config: `config.json` of the checkpoint directory, or, fetched, `config.json` checked against the
-    /// commitment.
-    pub fn config(&self) -> K3Config {
+    /// commitment. A config that does not load is an error by name: this machine failed (the CLI's exit 3).
+    pub fn config(&self) -> Result<K3Config, String> {
         if self.weights.is_none() {
-            return K3Config::from_file(&self.ckpt.join("config.json")).expect("the reader's config (run from the repository root)");
+            let path = self.ckpt.join("config.json");
+            return K3Config::from_file(&path).map_err(|e| format!("{}: {e:?} (run from the repository root)", path.display()));
         }
         use kanonic_load::files::CheckpointFiles;
         let v = self.verified();
-        let bytes = v.read("config.json", 0, v.len("config.json").expect("a committed config.json")).expect("config.json");
-        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("config.json is JSON");
-        K3Config::from_json(&json).expect("the fetched config")
+        let len = v.len("config.json").map_err(|e| format!("the committed config.json: {e:?}"))?;
+        let bytes = v.read("config.json", 0, len).map_err(|e| format!("the committed config.json: {e:?}"))?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("config.json is not JSON: {e}"))?;
+        K3Config::from_json(&json).map_err(|e| format!("the fetched config: {e:?}"))
     }
 }
 
 /// The model at `p`.
 pub fn load_model_at(p: &MachinePaths) -> Model {
-    let cfg = p.config();
+    let cfg = p.config().unwrap_or_else(|e| panic!("the machine's config: {e}"));
     let luts = Luts::from_spec();
     let weights = match &p.weights {
         None => load_weights(&p.ckpt, &cfg).expect("weights (run from the repository root)"),

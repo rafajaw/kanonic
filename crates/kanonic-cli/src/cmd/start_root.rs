@@ -8,7 +8,8 @@
 //! kanonic start-root --state FILE --model DIR --commitment FILE --model-root HEX
 //!   exit 0  the line on stdout: `<64 hex> <position>`
 //!   exit 2  refused: a flag is missing or refused, the state does not read, or it fails the model's checks
-//!   exit 3  this machine failed: the model's commitment does not read, or names another root than --model-root
+//!   exit 3  this machine failed: the model's commitment does not read or names another root than --model-root, or
+//!           its config does not load
 //! ```
 //!
 //! **A start's prompt is NOT private.** Every challenger replays from the start's state, so its bytes go to them, and an
@@ -24,7 +25,10 @@ pub fn main() {
     kanonic_dispute::honest::refuse_unknown_flags(&a, &["state"], TOOL);
     let state_path: String = crate::require_flag(&a, TOOL, "state", "a path");
     let machine = kanonic_dispute::honest::MachinePaths::from_args(&a, TOOL);
-    let cfg = machine.config();
+    let cfg = machine.config().unwrap_or_else(|e| {
+        eprintln!("{TOOL}: this machine failed: its config does not load: {e}");
+        std::process::exit(3);
+    });
     let mut st_args = BTreeMap::new();
     st_args.insert("start-state".to_string(), state_path);
     let state = kanonic_dispute::honest::start_state_from_args(&st_args, TOOL, &cfg, None).expect("given");

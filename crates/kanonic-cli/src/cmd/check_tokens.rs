@@ -22,8 +22,8 @@
 //!   exit 1  TOKEN MISMATCH: the first pass whose draw is not the posted id, with both ids
 //!   exit 2  refused, nothing was checked: the posts are malformed or are a decision claim's, there is no output id,
 //!           the list cannot be a reply to the request, or a flag is refused
-//!   exit 3  this machine failed, nothing was checked: the device asked for does not open or qualify, or the model's
-//!           commitment does not check
+//!   exit 3  this machine failed, nothing was checked: the device asked for does not open or qualify, the model's
+//!           commitment does not check, or its config does not load
 //! ```
 //!
 //! Run from the repository root.

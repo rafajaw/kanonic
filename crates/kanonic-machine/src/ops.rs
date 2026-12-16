@@ -70,7 +70,7 @@ pub fn regrid_i128(x: i128, from: i32, to: i32) -> i128 {
 /// fits 127 bits, at ANY left shift; past that, `±i128::MAX` by the sign, which every such caller saturates exactly as it
 /// would the exact value (the exact value is then far outside anything it stores). [`regrid_i128`] asserts its left
 /// shift below 100 and panics past it; at grids far from the store's (a KDA row exponent of 100,
-/// an AF1 dot at grid 117) that panic was a void where the spec defines the saturated value.
+/// an AF1 dot at grid 117) that panic stopped the rule where the spec defines the saturated value.
 pub(crate) fn regrid_i128_sat(x: i128, from: i32, to: i32) -> i128 {
     if from < to {
         // `to - from` in i64: the i32 subtraction overflows at the extremes.
@@ -1021,8 +1021,9 @@ pub fn dsa_key_in_domain(k: i64, heads: usize, d: usize) -> bool {
 
 /// **An indexer key entering the state, CHECKED against the §11 domain:** every element satisfies [`dsa_key_in_domain`]
 /// at `heads × d`, or this panics with the scorer's own message ([`dsa_scores`]). The machine calls it where a key is
-/// made (`Model::dsa_key`), in a full pass and in a replay's state-only pass alike; in a referee the panic is a void
-/// (spec §8.7), never a halt.
+/// made (`Model::dsa_key`), in a full pass and in a replay's state-only pass alike. No party's value reaches it on the
+/// published checkpoint (spec §11): in a referee the panic is the referee's failure (`RefereeFailure::Unexpected`),
+/// never a ruling, a void or a halt.
 pub(crate) fn dsa_key_checked(k: Vec<i32>, heads: usize, d: usize) -> Vec<i32> {
     assert!(
         k.iter().all(|&v| dsa_key_in_domain(v as i64, heads, d)),
@@ -2673,11 +2674,12 @@ mod tests {
     /// Integer path: exact conv sum, σ from L_sig (RNE-exact entries), one
     /// RNE to Q3.12 -> tolerance 1 Q3.12 ulp + the L_sig half-ulp mapped
     /// through |x| (bounded by the test operand sizes).
-    /// The sums a party's value reaches: a sum that leaves its type panics BY NAME in every build
-    /// (a void at the referee), never wraps into a value. Σx² over four `i64::MIN` leaves u128 (wrapping, it would reach
-    /// 0 and pass the 2^100 bound); the residual add of a term to `i64::MAX` leaves i64 (`Model::add_af1_into_p`). The
-    /// softmax's `l − m` over `[i64::MIN, i64::MAX]` is the exact 128-bit difference, which
-    /// `the_softmax_difference_is_exact_in_128_bits` pins at the spec's value.
+    /// The sums over values a party could supply: a sum that leaves its type panics BY NAME in every build (in a
+    /// referee, the referee's failure: a rule's inputs outside 32 bits are refused before it), never wraps into a
+    /// value. Σx² over four `i64::MIN` leaves u128 (wrapping, it would reach 0 and pass the 2^100 bound); the residual
+    /// add of a term to `i64::MAX` leaves i64 (`Model::add_af1_into_p`). The softmax's `l − m` over
+    /// `[i64::MIN, i64::MAX]` is the exact 128-bit difference, which `the_softmax_difference_is_exact_in_128_bits` pins
+    /// at the spec's value.
     #[test]
     fn the_party_reachable_sums_panic_by_name_in_every_build() {
         let msg = |r: std::thread::Result<()>| match r {
@@ -2697,10 +2699,11 @@ mod tests {
         assert_eq!(msg(std::panic::catch_unwind(|| drop(softmax_numerators_q510(&[-(1 << 40), 1 << 40], -16, &luts, &mut Sites::new())))), "computed");
     }
 
-    /// The convolution: a pre-state's window bases are a party's, and a spread of 79 (inside the
-    /// assertion's bound of 80) with values near 2^21 makes `acc·σ` leave 128 bits. Unchecked, it would wrap in a release
-    /// build (a value, so a ruling) and panic in a build with overflow checks (a void): it panics, by name, in every build,
-    /// in both convolutions (the exact q/k path and the stored v path). The same windows at spread 60 compute.
+    /// The convolution: a spread of 79 (inside the assertion's bound of 80) with values near 2^21 makes `acc·σ` leave
+    /// 128 bits. Unchecked, it would wrap in a release build (a value, so a ruling) and panic in a build with overflow
+    /// checks: it panics, by name, in every build, in both convolutions (the exact q/k path and the stored v path). The
+    /// same windows at spread 60 compute. A referee's pre-state cannot reach it: its window bases are refused outside
+    /// the AF1 range [−47, 17] when it is read (a spread of at most 64).
     #[test]
     fn conv4_overflow_panics_by_name_in_every_build() {
         let luts = luts();
@@ -3435,7 +3438,7 @@ mod tests {
 
     /// **An out-of-domain key is still refused, with the per-row scorer's message**: through the batched
     /// scorer's parallel workers, a key at 2^21 at K3.1's 32 × 128, placed in a LATER chunk, panics with "outside the §11
-    /// domain". It never yields a score. The referee's `catch_unwind` reads that panic as a void, as before.
+    /// domain". It never yields a score. In a referee that panic is the referee's failure, never a score.
     #[test]
     fn the_batched_scorer_refuses_an_out_of_domain_key_with_its_message() {
         let (heads, d) = (32usize, 128usize);

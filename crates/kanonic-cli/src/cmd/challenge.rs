@@ -18,8 +18,8 @@
 //!   exit 1  a divergence: the first trench whose root differs, or the first drawn token that differs
 //!   exit 2  refused: the posts are malformed or the reply has not ended, they name rules or weights this challenger
 //!           does not hold, post 0 is another request, or a flag is refused. Nothing was replayed
-//!   exit 3  this machine failed: the device asked for does not open or qualify, or the model's commitment does not
-//!           check. Nothing was replayed
+//!   exit 3  this machine failed: the device asked for does not open or qualify, the model's commitment does not
+//!           check, or its config does not load. Nothing was replayed
 //! ```
 //!
 //! `--gpu` runs the replay on a device (`docs/cli.md`). A device that does not open stops the command: a replay that
@@ -157,7 +157,10 @@ pub(crate) fn admit_decision_posts(a: &BTreeMap<String, String>, machine: &kanon
     });
     let spec_root = kanonic_machine::spec::spec_hash();
     let model_root = decode_root_at(machine);
-    let cfg = machine.config();
+    let cfg = machine.config().unwrap_or_else(|e| {
+        eprintln!("{tool}: this machine failed: its config does not load: {e}");
+        std::process::exit(3);
+    });
     // The empty state's root from the process's cache (the 452 MB norm input is hashed once per spec and model).
     let empty_state_root = kanonic_dispute::request::empty_state_root(spec_root, model_root, &cfg);
     let authorized = kanonic_dispute::honest::authorized_start_roots_from_args(a, tool);
@@ -296,7 +299,10 @@ pub(crate) fn admit_request(a: &BTreeMap<String, String>, machine: &kanonic_disp
     });
     let spec_root = kanonic_machine::spec::spec_hash();
     let model_root = decode_root_at(machine);
-    let cfg = machine.config();
+    let cfg = machine.config().unwrap_or_else(|e| {
+        eprintln!("{tool}: this machine failed: its config does not load: {e}");
+        std::process::exit(3);
+    });
     // The empty state's root from the process's cache: admission never rebuilds the 452 MB norm input.
     let empty_state_root = kanonic_dispute::request::empty_state_root(spec_root, model_root, &cfg);
     let authorized = kanonic_dispute::honest::authorized_start_roots_from_args(a, tool);

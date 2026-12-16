@@ -175,7 +175,7 @@ fn a_game_through_the_facade() {
                     // The referee: a model holding exactly what the game names.
                     let needs = Needs::from(g.needs().expect("evidence is awaited"));
                     let held = load_verifier_model(&paths(), &needs).expect("the referee's model");
-                    g.submit_bytes(&held, &bytes).expect("the evidence authenticates");
+                    g.submit_bytes(&held, &bytes).expect("the referee does not fail").expect("the evidence authenticates");
                     record.extend_from_slice(&bytes);
                     referee = Some((needs, held));
                 }
@@ -188,10 +188,10 @@ fn a_game_through_the_facade() {
     assert!(matches!(outcome, Outcome::Fraud { trench, at: At::Node(Node::Mid(_, 2)), what: "output" } if trench == j), "the false claim: {outcome:?}");
 
     // The game as one artifact, ruled by the same one-half model.
-    assert_eq!(transcript::needs(&stream, &TRUSTED, &model.cfg, &none, &record).map(Needs::from), Ok(needs.clone()), "the transcript names the same piece");
-    assert_eq!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &one_half, &record), Ok(outcome), "the transcript replays to the game's ruling");
-    assert!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &one_half, &record[..record.len() - 1]).is_err(), "one byte short rules nothing");
-    assert!(transcript::verify(&honest_stream, &TRUSTED, &model.cfg, &none, &one_half, &record).is_err(), "against other posts it rules nothing");
+    assert_eq!(transcript::needs(&stream, &TRUSTED, &model.cfg, &none, &record).map(|r| r.map(Needs::from)), Ok(Ok(needs.clone())), "the transcript names the same piece");
+    assert_eq!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &one_half, &record), Ok(Ok(outcome)), "the transcript replays to the game's ruling");
+    assert!(matches!(transcript::verify(&stream, &TRUSTED, &model.cfg, &none, &one_half, &record[..record.len() - 1]), Ok(Err(_))), "one byte short is void");
+    assert!(matches!(transcript::verify(&honest_stream, &TRUSTED, &model.cfg, &none, &one_half, &record), Ok(Err(_))), "against other posts it is void");
 
     // The honest claim, challenged at the same trench by a challenger that takes the first branch of every node, and
     // defended by replay alone.
@@ -210,7 +210,7 @@ fn a_game_through_the_facade() {
                 let ev = evidence(&g, &defender, &Held { start: &at_start, prev: &prev, digests: &digests }).unwrap_or_else(|| panic!("the defender's evidence at {at:?}"));
                 let bytes = moves::encode_evidence(g.cfg(), &ev).expect("a party's own evidence is canonical");
                 let held = load_verifier_model(&paths(), &Needs::from(g.needs().expect("evidence is awaited"))).expect("the referee's model");
-                g.submit_bytes(&held, &bytes).expect("the evidence authenticates");
+                g.submit_bytes(&held, &bytes).expect("the referee does not fail").expect("the evidence authenticates");
             }
             Phase::Ruled(o) => break o,
         }

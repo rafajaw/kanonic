@@ -9,12 +9,18 @@
 //! - **fraud**: the recomputed value's digest (or the drawn token) differs from what is committed;
 //! - **refuted**: it is equal;
 //! - **void** ([`Invalid`]): evidence that does not authenticate, holds the wrong inputs, or leaves the machine's domain
-//!   (a panic in the arithmetic is caught). Void is never a ruling.
+//!   (each domain bound is a typed refusal, checked before the operation it bounds). Void is never a ruling.
+//! - **the referee's failure** ([`RefereeFailure`]): neither a ruling nor a void, and never the evidence's fault. The
+//!   referee could not rule (its weight sources failed, its model does not hold the rule's piece or is of another
+//!   config: `Unavailable`), or an unwind escaped the referee's run (`Unexpected`: an internal assertion, a bug, never
+//!   a legitimate path). Every entry point returns it typed, outside the void:
+//!   `Result<Result<_, Invalid>, RefereeFailure>`.
 //!
 //! On a model with a backend (a GPU, `Model::set_backend`), the backend's answer counts only when it is a ruling: on
 //! anything else (a device error, memory it refused, any panic of its run, a void) the WHOLE rule runs again on this
-//! CPU, from the evidence, and the CPU's answer is the referee's. So the void set is the CPU's whatever the referee
-//! runs on. `Model::backend_run` says which path ruled.
+//! CPU, from the evidence, and the CPU's answer is the referee's, a failure included. A failing weight source is not
+//! the backend's: it is `Unavailable` from either run, and the CPU does not rerun. So the outcome is the CPU's
+//! whatever the referee runs on. `Model::backend_run` says which path ruled.
 
 use crate::request::InferenceRequest;
 use crate::stage::{holds, layer_from_pre, layer_pre_of, LayerPre};
@@ -97,14 +103,43 @@ pub enum Invalid {
     Inputs(&'static str),
     /// This input's path does not authenticate.
     Path(Node),
-    /// The pre-state is missing, malformed, or does not authenticate.
+    /// The pre-state is missing, malformed, outside the machine's domain, or does not authenticate.
     PreState(&'static str),
-    /// The referee's model does not hold what the rule reads.
-    Model(&'static str),
     /// No token is drawn at this pass.
     NoToken,
-    /// The arithmetic left the machine's domain on these inputs.
+    /// The rule's input is outside the machine's own domain: a sampled draw past the 32-bit block counter (spec §7).
     OutOfDomain(String),
+}
+
+/// **Why the referee neither ruled nor voided**: its own failure, never the evidence's (spec §8.7). The evidence is not
+/// judged: the same bytes go to a referee that can rule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RefereeFailure {
+    /// The referee COULD NOT RULE: its weight sources served no bytes that check ([`kanonic_load::files::Unavailable`]),
+    /// its model does not hold the piece the rule reads or is of another config than the game's, or it has a seed hook
+    /// armed. Another, provisioned referee rules on the same bytes. The CLI's exit 3.
+    Unavailable(String),
+    /// An UNEXPECTED failure: an unwind escaped the referee's run (decoding the submission, sizing it, or the rule on
+    /// the CPU: an internal assertion or another panic). No legitimate path leads here: it is a defect of the referee
+    /// or of its machine. The message is a hint for the diagnosis, never a classification. The CLI's exit 6.
+    Unexpected(String),
+}
+
+/// `run`, with any unwind out of it turned into a [`RefereeFailure`]: the typed
+/// [`kanonic_load::files::Unavailable`] is `Unavailable`, anything else `Unexpected`. The one place a referee's unwind
+/// is classified, by its payload's TYPE: the entry points (`adjudicate`, `adjudicate_score`, both games' submissions,
+/// the transcript verifiers) each run their whole body under it.
+pub(crate) fn run_guarded<T>(run: impl FnOnce() -> T) -> Result<T, RefereeFailure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|e| match e.downcast::<kanonic_load::files::Unavailable>() {
+        Ok(u) => RefereeFailure::Unavailable(u.0),
+        Err(e) => RefereeFailure::Unexpected(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()),
+    })
+}
+
+/// The referee could not rule: unwind with the typed [`kanonic_load::files::Unavailable`], which [`run_guarded`] returns
+/// as [`RefereeFailure::Unavailable`].
+pub(crate) fn unwind_unavailable(why: String) -> ! {
+    std::panic::panic_any(kanonic_load::files::Unavailable(why))
 }
 
 fn digest_of(vals: &[i64]) -> Digest {
@@ -145,8 +180,9 @@ fn authenticated(model: &Model, shape: &Shape, known: &HashMap<Node, Digest>, ne
         }
         // The residual's domain (spec §11): every vector a rule reads is the residual stream, which the machine
         // saturates to 32 bits at every write (`Model::add_af1_into_p`, `ops::mix_entries`). A committed value outside
-        // it is no value any run writes: void, before any arithmetic sees it. Without this, a sum over such values
-        // (the RMS norm's Σx²) would wrap in a release build and RULE, where a build with overflow checks voids.
+        // it is no value any run writes: void, before any arithmetic sees it. Without this, such values would reach the
+        // checked sums (the RMS norm's Σx² leaves u128 over four `i64::MIN`) and stop the rule in every build: the
+        // referee's failure where the evidence is void.
         if g.values.iter().any(|&v| i32::try_from(v).is_err()) {
             return Err(Invalid::Inputs("a value outside the residual's 32-bit range"));
         }
@@ -165,32 +201,27 @@ pub(crate) fn pre_tree(ctx: &TrenchCtx<'_>, shape: &Shape) -> (u64, Shape, HashM
     }
 }
 
-/// **The referee at a rule point**: `node`, committed as `digest` (the descent's), and `evidence`.
-pub fn adjudicate(model: &Model, ctx: &TrenchCtx<'_>, shape: &Shape, known: &HashMap<Node, Digest>, node: Node, digest: Digest, evidence: &Evidence) -> Result<Ruling, Invalid> {
+/// **The referee at a rule point**: `node`, committed as `digest` (the descent's), and `evidence`. A ruling, a void, or
+/// the referee's failure ([`RefereeFailure`]).
+pub fn adjudicate(model: &Model, ctx: &TrenchCtx<'_>, shape: &Shape, known: &HashMap<Node, Digest>, node: Node, digest: Digest, evidence: &Evidence) -> Result<Result<Ruling, Invalid>, RefereeFailure> {
+    run_guarded(|| rule_at_node(model, ctx, shape, known, node, digest, evidence))
+}
+
+/// [`adjudicate`] inside an entry point's guard: may unwind, which the guard classifies.
+pub(crate) fn rule_at_node(model: &Model, ctx: &TrenchCtx<'_>, shape: &Shape, known: &HashMap<Node, Digest>, node: Node, digest: Digest, evidence: &Evidence) -> Result<Ruling, Invalid> {
     ruled(model, || adjudicate_total(model, ctx, shape, known, node, digest, evidence))
 }
 
-/// One run of a rule with every panic caught: the arithmetic left the machine's domain, a void (spec §8.7). Except
-/// [`kanonic_load::files::Unavailable`]: the referee's own weight sources failed, so the referee COULD NOT
-/// RULE. That is never a void (the evidence is not at fault) and never a ruling: it is handed on, unwinding out of the
-/// referee's entry point with the game unchanged.
-fn caught(run: &dyn Fn() -> Result<Ruling, Invalid>) -> Result<Ruling, Invalid> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-        Ok(r) => r,
-        Err(e) if e.is::<kanonic_load::files::Unavailable>() => std::panic::resume_unwind(e),
-        Err(e) => Err(Invalid::OutOfDomain(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())),
-    }
-}
-
-/// **The referee's run of a rule, on the model's backend when it has one.** With no backend, one CPU run
-/// ([`caught`]). With one, the backend's answer counts ONLY when it is a
-/// ruling: on anything else (a device error, a buffer the device refused, any panic of its run, a void, an `Err`) the
-/// WHOLE rule runs again on this CPU, from the evidence, with the backend switched off at every site
-/// ([`Model::without_backend`]), and the CPU's answer is the referee's. Never op by op: after a failure the device's
-/// state (a KDA state it holds, its mirrors) is not the host's. So the referee's void set is the CPU's whatever it runs on,
-/// and its rulings are the CPU's wherever the device computes the CPU's values (the backend's contract). A failure of
-/// the referee's weight sources ([`kanonic_load::files::Unavailable`]) is not a backend failure: [`caught`] hands it on
-/// from either run, so the CPU does not rerun a rule it could not read either.
+/// **The referee's run of a rule, on the model's backend when it has one.** With no backend, one CPU run. With one,
+/// the backend's answer counts ONLY when it is a ruling: on anything else (a device error, a buffer the device refused,
+/// any panic of its run, a void, an `Err`) the WHOLE rule runs again on this CPU, from the evidence, with the backend
+/// switched off at every site ([`Model::without_backend`]), and the CPU's answer is the referee's. Never op by op:
+/// after a failure the device's state (a KDA state it holds, its mirrors) is not the host's. So the referee's outcome is
+/// the CPU's whatever it runs on, and its rulings are the CPU's wherever the device computes the CPU's values (the
+/// backend's contract). The CPU's run is not caught here: an unwind out of it reaches the entry point's guard
+/// ([`run_guarded`]), so only the CPU can give [`RefereeFailure::Unexpected`]. A failure of the referee's weight sources
+/// ([`kanonic_load::files::Unavailable`]) is not a backend failure: it is handed on from either run, so the CPU does
+/// not rerun a rule it could not read either.
 /// [`Model::backend_run`] says which path ruled. The backend's run starts from an EMPTY device
 /// ([`Model::release_backend`]): what a rule needs there is a function of the rule, never of the rules before
 /// it, and a release that fails is a failure of the backend's run like any other.
@@ -207,24 +238,46 @@ fn ruled(model: &Model, run: impl Fn() -> Result<Ruling, Invalid>) -> Result<Rul
             "the referee's model has seed hook(s) {armed:?} armed: a referee rules only on the honest machine"
         )));
     }
+    // A test's seeded bug inside the rule's run ([`seeded`]): it fires on every attempt.
+    let run = || {
+        #[cfg(test)]
+        seeded::panic_if_armed();
+        run()
+    };
     if !model.has_backend() {
         model.set_backend_run(BackendRun::Cpu);
-        return caught(&run);
+        return run();
     }
     let on_backend = || {
         model.release_backend();
         run()
     };
-    let why = match caught(&on_backend) {
-        Ok(ruling) => {
+    let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_backend)) {
+        Ok(Ok(ruling)) => {
             model.set_backend_run(BackendRun::Backend);
             return Ok(ruling);
         }
-        Err(e) => format!("{e:?}"),
+        Ok(Err(void)) => format!("{void:?}"),
+        Err(e) if e.is::<kanonic_load::files::Unavailable>() => std::panic::resume_unwind(e),
+        Err(e) => format!("a panic ({})", e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()),
     };
-    let cpu = model.without_backend(|| caught(&run));
     model.set_backend_run(BackendRun::CpuAfterBackend(why));
-    cpu
+    model.without_backend(run)
+}
+
+/// A test's seeded bug inside every rule's run on its thread: armed, [`ruled`]'s run panics with a `String`, as an
+/// internal assertion would.
+#[cfg(test)]
+pub(crate) mod seeded {
+    thread_local! {
+        pub(crate) static PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn panic_if_armed() {
+        if PANIC.get() {
+            panic!("{}", String::from("a seeded bug in the rule's run"));
+        }
+    }
 }
 
 fn verdict(equal: bool, what: &'static str) -> Ruling {
@@ -255,7 +308,7 @@ fn adjudicate_total(model: &Model, ctx: &TrenchCtx<'_>, shape: &Shape, known: &H
         return Err(Invalid::PreState("surplus: this rule reads no state"));
     }
     if !held {
-        return Err(Invalid::Model(what));
+        unwind_unavailable(format!("the referee's model does not hold {what}"));
     }
     let values = authenticated(model, shape, known, &needed_inputs(shape, rule), &ev.inputs)?;
     let mut sites = Sites::new();
@@ -332,7 +385,7 @@ pub(crate) fn adjudicate_token(
             return Err(Invalid::NoToken);
         }
         if !holds(model, "lm_head.weight") {
-            return Err(Invalid::Model("the head"));
+            unwind_unavailable("the referee's model does not hold the head".into());
         }
         if evidence.pre.is_some() {
             return Err(Invalid::PreState("surplus: this rule reads no state"));
@@ -351,8 +404,23 @@ pub(crate) fn adjudicate_token(
 /// **The referee at a decision claim's score** (spec §8.8): the Q0.16 vector posted with the claim's last post,
 /// recomputed from the head's authenticated inputs at the claim's last pass. The score is
 /// [`kanonic_machine::decision::score`] over the request's options and τ; a vector that differs is Fraud. The evidence is
-/// the head's inputs, exactly the token rule's.
+/// the head's inputs, exactly the token rule's. A ruling, a void, or the referee's failure ([`RefereeFailure`]).
 pub fn adjudicate_score(
+    model: &Model,
+    ctx: &DecisionCtx<'_>,
+    shape: &Shape,
+    known: &HashMap<Node, Digest>,
+    q: u64,
+    options: &[u32],
+    temperature_q12: u64,
+    claimed: &[u32],
+    evidence: &Evidence,
+) -> Result<Result<Ruling, Invalid>, RefereeFailure> {
+    run_guarded(|| rule_score(model, ctx, shape, known, q, options, temperature_q12, claimed, evidence))
+}
+
+/// [`adjudicate_score`] inside an entry point's guard: may unwind, which the guard classifies.
+pub(crate) fn rule_score(
     model: &Model,
     ctx: &DecisionCtx<'_>,
     shape: &Shape,
@@ -370,7 +438,7 @@ pub fn adjudicate_score(
             return Err(Invalid::NoToken);
         }
         if !holds(model, "lm_head.weight") {
-            return Err(Invalid::Model("the head"));
+            unwind_unavailable("the referee's model does not hold the head".into());
         }
         if evidence.pre.is_some() {
             return Err(Invalid::PreState("surplus: this rule reads no state"));
@@ -548,7 +616,7 @@ mod tests {
                     let d = descend_to(&s.shape, post.ops_root, &data(&s), target);
                     let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
                     let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
-                    assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "K = {k}, start {p0}, trench {}: {node:?}", post.index);
+                    assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "K = {k}, start {p0}, trench {}: {node:?}", post.index);
                     points += 1;
                 }
                 let known: HashMap<Node, Digest> = [(Node::Ops, post.ops_root)].into();
@@ -608,7 +676,7 @@ mod tests {
             let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
             assert_eq!(node, want, "{what}: the descent ends at the forgery");
             let ev = evidence_for(&c, &honest.shape, &own, d.known(), node);
-            assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ruling::Fraud { what: kind }), "{what}");
+            assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Fraud { what: kind })), "{what}");
         }
         // A hidden-state fault: the operator's REAL state of layer 1 (KDA) is changed at one position and its run goes on
         // from it over the same tokens, so its whole tree is a wrong machine's. Mid-trench (position 2) the first
@@ -636,7 +704,7 @@ mod tests {
             let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
             assert_eq!(node, want, "a hidden-state fault at position {at}: the first committed value that differs");
             let ev = evidence_for(&c, &honest.shape, &own, d.known(), node);
-            assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ruling::Fraud { what: kind }), "a hidden-state fault at position {at}");
+            assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Fraud { what: kind })), "a hidden-state fault at position {at}");
         }
         // A substituted token: the operator posts another token and computes on from it, so the trench's root agrees with
         // the challenger's replay of the posts; the head convicts.
@@ -659,10 +727,10 @@ mod tests {
 
     /// A referee holding only what a rule reads (one half of one layer; the embedding rule: the ONE row of the token its
     /// pass consumes; a posted token: the head) rules as the full model does, convicts another digest, and a referee
-    /// holding another piece (another layer's half, the head for the embedding, another row, a row for a token) is void
-    /// for its model, never a ruling. The head's holder holds no embedding; a row's holder holds no head and no table.
+    /// holding another piece (another layer's half, the head for the embedding, another row, a row for a token) COULD
+    /// NOT RULE (`RefereeFailure::Unavailable`): never a ruling, and never a void of the evidence. The head's holder holds no embedding; a row's holder holds no head and no table.
     #[test]
-    fn a_referee_holding_one_half_rules_and_another_is_void() {
+    fn a_referee_holding_one_half_rules_and_another_could_not_rule() {
         use crate::harness::{holding, pieces, Piece};
         let model = load_model_rooted();
         let k = 4u64;
@@ -717,13 +785,13 @@ mod tests {
                 let d = descend_to(&s.shape, post.ops_root, &data(&s), target);
                 let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
                 let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
-                assert_eq!(adjudicate(by(right), &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "trench {}: {node:?} by the holder of {right:?}", post.index);
+                assert_eq!(adjudicate(by(right), &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "trench {}: {node:?} by the holder of {right:?}", post.index);
                 let mut other = digest;
                 other[0] ^= 1;
-                assert!(matches!(adjudicate(by(right), &c, &s.shape, d.known(), node, other, &ev), Ok(Ruling::Fraud { .. })), "trench {}: {node:?}, another digest", post.index);
+                assert!(matches!(adjudicate(by(right), &c, &s.shape, d.known(), node, other, &ev), Ok(Ok(Ruling::Fraud { .. }))), "trench {}: {node:?}, another digest", post.index);
                 for w in wrong {
                     let got = adjudicate(by(w), &c, &s.shape, d.known(), node, digest, &ev);
-                    assert!(matches!(got, Err(Invalid::Model(_))), "trench {}: {node:?} by the holder of {w:?}: {got:?}", post.index);
+                    assert!(matches!(got, Err(RefereeFailure::Unavailable(_))), "trench {}: {node:?} by the holder of {w:?}: {got:?}", post.index);
                 }
                 ruled += 1;
             }
@@ -732,10 +800,12 @@ mod tests {
                 let p = s.passes.start + q;
                 if p + 1 >= input && p + 1 < tokens.len() as u64 {
                     let ev = evidence_for_token(&s.shape, &own, &known, q);
-                    assert_eq!(adjudicate_token(holder(Piece::Head), &c, &r.request, &s.shape, &known, q, &ev), Ok(Ruling::Refuted), "the token drawn at pass {p}, by the head's holder");
-                    assert_eq!(adjudicate_token(holder(Piece::Attn(0)), &c, &r.request, &s.shape, &known, q, &ev), Err(Invalid::Model("the head")), "the token drawn at pass {p}, by a layer's holder");
+                    let token = |m: &Model| run_guarded(|| adjudicate_token(m, &c, &r.request, &s.shape, &known, q, &ev));
+                    assert_eq!(token(holder(Piece::Head)), Ok(Ok(Ruling::Refuted)), "the token drawn at pass {p}, by the head's holder");
+                    let unavailable = Err(RefereeFailure::Unavailable("the referee's model does not hold the head".into()));
+                    assert_eq!(token(holder(Piece::Attn(0))), unavailable, "the token drawn at pass {p}, by a layer's holder");
                     let row = rows.values().next().expect("the premise: a row's holder was made");
-                    assert_eq!(adjudicate_token(row, &c, &r.request, &s.shape, &known, q, &ev), Err(Invalid::Model("the head")), "the token drawn at pass {p}, by a row's holder");
+                    assert_eq!(token(row), unavailable, "the token drawn at pass {p}, by a row's holder");
                     tokens_ruled += 1;
                 }
             }
@@ -783,11 +853,11 @@ mod tests {
             let (node, digest, known) = at(node);
             let ev = evidence_for(&c, &s.shape, &own, &known, node);
             let with = Evidence { pre: Some(surplus.clone()), ..ev.clone() };
-            if adjudicate(&model, &c, &s.shape, &known, node, digest, &ev) != Ok(Ruling::Refuted) {
+            if adjudicate(&model, &c, &s.shape, &known, node, digest, &ev) != Ok(Ok(Ruling::Refuted)) {
                 failures.push(format!("{node:?}: the honest evidence is not Refuted"));
             }
             match adjudicate(&model, &c, &s.shape, &known, node, digest, &with) {
-                Err(Invalid::PreState(_)) if longer(&ev, &with) => {}
+                Ok(Err(Invalid::PreState(_))) if longer(&ev, &with) => {}
                 other => failures.push(format!("{node:?} with a surplus pre-state: {other:?} (its bytes longer: {})", longer(&ev, &with))),
             }
             checked += 1;
@@ -831,7 +901,7 @@ mod tests {
         let d = descend_to(&s.shape, posts[1].ops_root, &data(&s), target);
         let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
         let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
-        assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "the premise: the honest evidence");
+        assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "the premise: the honest evidence");
         let with_path = ev.inputs.iter().position(|i| !i.siblings.is_empty()).expect("the premise: an input with a path");
         let needed = needed_inputs(&s.shape, s.shape.rule(node).expect("a rule point"));
         let count = Invalid::Inputs("count");
@@ -868,8 +938,9 @@ mod tests {
         let n = cases.len();
         for (what, e, allowed) in cases {
             match adjudicate(&model, &c, &s.shape, d.known(), node, digest, &e) {
-                Err(why) => assert!(allowed.contains(&why), "{what}: void with {why:?}, owed one of {allowed:?}"),
-                Ok(ruling) => panic!("{what}: RULED {ruling:?}; owed void, one of {allowed:?}"),
+                Ok(Err(why)) => assert!(allowed.contains(&why), "{what}: void with {why:?}, owed one of {allowed:?}"),
+                Ok(Ok(ruling)) => panic!("{what}: RULED {ruling:?}; owed void, one of {allowed:?}"),
+                Err(f) => panic!("{what}: the referee failed ({f:?}); owed void, one of {allowed:?}"),
             }
         }
         // A previous trench posted with a wrong end position and everything else honest, and evidence built against that
@@ -883,7 +954,7 @@ mod tests {
         let own_wrong = OwnTrench { data: data(&s), values: own.values, start: own.start, prev: wrong_prev };
         let e = evidence_for(&c_wrong, &s.shape, &own_wrong, d.known(), node);
         assert_eq!(e.inputs, ev.inputs, "the premise: only the pre-state's side differs");
-        assert_eq!(adjudicate(&model, &c_wrong, &s.shape, d.known(), node, digest, &e), Err(unauthenticated), "a previous trench posted with a wrong position");
+        assert_eq!(adjudicate(&model, &c_wrong, &s.shape, d.known(), node, digest, &e), Ok(Err(unauthenticated)), "a previous trench posted with a wrong position");
         eprintln!("{n} bad evidences and the wrong previous position are void, each by its own refusal");
     }
 
@@ -923,7 +994,7 @@ mod tests {
                 let got = adjudicate(&model, &c2, &s.shape, d.known(), node, digest, &ev);
                 // Legal by spec §2.5's numbers (exponents −40 … 24, the base 7 below), not by the predicate under test.
                 match (&got, (-47..=17).contains(&base)) {
-                    (Err(Invalid::PreState(_)), false) | (Ok(_), true) => {}
+                    (Ok(Err(Invalid::PreState(_))), false) | (Ok(Ok(_)), true) => {}
                     _ => failures.push(format!("window {w}, base {base}: {got:?}")),
                 }
                 cases += 1;
@@ -934,9 +1005,9 @@ mod tests {
 
     /// The domain (spec §8.7, §11): an operator commits a trench in which ONE vector is far outside the residual's
     /// 32-bit range (`m_l`, and apart `v_l`), in a tree that is otherwise its own: every value `2^50`, or the wrapping
-    /// vector (four `i64::MIN`, the rest `2^44`, whose Σx² would wrap u128 to a small sum in a release build and RULE).
-    /// A rule that READS that vector as an authenticated input (the FFN rule at `Out(q, l)`; the attention rule at
-    /// `Mid(q, l)`) is void (`Inputs`, the residual's domain), in every build, never a ruling and never a panic. The
+    /// vector (four `i64::MIN`, the rest `2^44`, whose Σx² leaves u128: unchecked, it would wrap to a small sum and
+    /// RULE). A rule that READS that vector as an authenticated input (the FFN rule at `Out(q, l)`; the attention rule
+    /// at `Mid(q, l)`) is void (`Inputs`, the residual's domain), in every build, never a ruling and never a panic. The
     /// honest challenger never needs that rule: the garbage value is itself the first rule point that differs, and its
     /// own rule convicts it.
     #[test]
@@ -982,7 +1053,7 @@ mod tests {
             let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
             let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
             match adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev) {
-                Err(Invalid::Inputs(m)) if m.contains("32-bit") => eprintln!("the domain, {what}: {node:?} is void ({m})"),
+                Ok(Err(Invalid::Inputs(m))) if m.contains("32-bit") => eprintln!("the domain, {what}: {node:?} is void ({m})"),
                 other => panic!("{what}: the rule at {node:?} over an out-of-range input: {other:?}"),
             }
             // The honest challenger: its descent ends at the garbage value itself, and that value's own rule convicts.
@@ -997,7 +1068,7 @@ mod tests {
             let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
             assert_eq!(node, first, "{what}: the first rule point that differs is the garbage value");
             let ev = evidence_for(&c, &s.shape, &hown, d.known(), node);
-            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Fraud { what: "output" }), "{what}: convicted at {node:?}");
+            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Fraud { what: "output" })), "{what}: convicted at {node:?}");
         }
     }
 
@@ -1072,7 +1143,7 @@ mod tests {
         assert_eq!(node, Node::Mid(0, 3), "the kv_b_proj fault first shows in layer 3's attention at pass 1 (trench 2's only pass)");
         let ev = evidence_for(&c, &honest.shape, &own, d.known(), node);
         model.lazy_kv_derived.set(0);
-        assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ruling::Fraud { what: "output" }), "a kv_b_proj fault through the lazy replay");
+        assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Fraud { what: "output" })), "a kv_b_proj fault through the lazy replay");
         let derived = model.lazy_kv_derived.get();
         assert!(derived > 0, "the premise: the conviction derived a cached row lazily");
         // The honest claim's same rule point, by the same rule: refuted, through the same lazy path.
@@ -1080,7 +1151,7 @@ mod tests {
         let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
         let ev = evidence_for(&c, &honest.shape, &own, d.known(), node);
         model.lazy_kv_derived.set(0);
-        assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "the honest trench's same rule point");
+        assert_eq!(adjudicate(&model, &c, &honest.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "the honest trench's same rule point");
         assert_eq!(model.lazy_kv_derived.get(), derived, "the honest replay derives the same rows");
     }
 
@@ -1318,7 +1389,7 @@ mod tests {
             let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
             model.dsa_rows_scored.set(0);
             model.lazy_kv_derived.set(0);
-            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "{node:?}");
+            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "{node:?}");
             assert_eq!(model.dsa_rows_scored.get(), scored, "{node:?}: the cached keys scored");
             let derived = model.lazy_kv_derived.get();
             if scored == 0 {
@@ -1329,14 +1400,15 @@ mod tests {
         }
     }
 
-    /// **A key outside the §11 domain, made during a replay, voids both attention rules** (spec §8.7, "The domain"): a
-    /// state-only pass scores nothing, so its void set must come from the key's check at append. The fixture's
+    /// **A key outside the §11 domain, made during a replay, is the referee's failure on both attention rules** (spec
+    /// §8.7, §11): a state-only pass scores nothing, so the key's check at append is what stops it. The fixture's
     /// `H·d = 256` puts the domain at `2^25`, above any KF19 value, so the REFEREE's model reads `index_num_heads` as
-    /// `2^20` (the domain falls to `2^8`): it stands for authenticated inputs that make an out-of-domain key. The claim is
-    /// the honest model's; trench 1 starts from the empty state (no keys to refuse at the pre-state). Both the end-state
-    /// rule (every pass state-only) and the attention rule at the last pass are VOID, never a ruling.
+    /// `2^20` (the domain falls to `2^8`): a machine whose own arithmetic makes an out-of-domain key from authenticated,
+    /// in-domain inputs. On the published model no party's value does (an admission check of the model's,
+    /// SECURITY_CONSIDERATIONS.md), so the key's assertion guards the machine itself: `RefereeFailure::Unexpected`, never
+    /// a ruling and never a void. The claim is the honest model's; trench 1 starts from the empty state.
     #[test]
-    fn a_replayed_key_outside_the_domain_voids_both_attention_rules() {
+    fn a_replayed_key_outside_the_domain_is_a_referee_failure_on_both_attention_rules() {
         let model = crate::honest::load_model_dsa_rooted(Some(2));
         let k = 4u64;
         let r = run(&model, model.new_state(), None, k, PROMPT, &|_, _| {});
@@ -1367,11 +1439,11 @@ mod tests {
             let d = descend_to(&s.shape, posts[(j - 1) as usize].ops_root, &data(&s), target);
             let Phase::AtRule { node, digest } = d.phase().clone() else { unreachable!() };
             let ev = evidence_for(&c, &s.shape, &own, d.known(), node);
-            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "{node:?}: the honest referee");
+            assert_eq!(adjudicate(&model, &c, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "{node:?}: the honest referee");
             let got = adjudicate(&referee, &c, &s.shape, d.known(), node, digest, &ev);
             match &got {
-                Err(Invalid::OutOfDomain(m)) => eprintln!("{node:?}: void ({m})"),
-                other => panic!("{node:?}: {other:?} is not a void"),
+                Err(RefereeFailure::Unexpected(m)) => eprintln!("{node:?}: the referee's failure ({m})"),
+                other => panic!("{node:?}: {other:?} is not the referee's failure"),
             }
         }
     }
@@ -1490,7 +1562,7 @@ mod tests {
         }
     }
 
-    type RuleRun<'a> = (String, Box<dyn Fn(&Model) -> Result<Ruling, Invalid> + 'a>);
+    type RuleRun<'a> = (String, Box<dyn Fn(&Model) -> Result<Result<Ruling, Invalid>, RefereeFailure> + 'a>);
 
     /// Each case under the backend rule. `cpu` never had a backend (the anchor). `referee` gets a `Failing` device:
     /// - one that never fails: the case's answer, ruled on the device when it is a ruling (`Backend`); it reaches the
@@ -1512,7 +1584,7 @@ mod tests {
             assert!(all >= 1, "{label}: the premise: the rule's run reaches the device");
             assert_eq!(got, want, "{label}: a device that never fails");
             match (&want, referee.backend_run()) {
-                (Ok(_), BackendRun::Backend) | (Err(_), BackendRun::CpuAfterBackend(_)) => {}
+                (Ok(Ok(_)), BackendRun::Backend) | (Ok(Err(_)) | Err(_), BackendRun::CpuAfterBackend(_)) => {}
                 (_, run) => panic!("{label}: a device that never fails, answer {want:?}, ran {run:?}"),
             }
             for fail_at in [1, all] {
@@ -1543,8 +1615,8 @@ mod tests {
     /// - an FFN rule at the dense layer and at an MoE layer, `Out(last, l)`;
     /// - the token rule (an honest draw and a substituted token: Fraud);
     /// - the decision score rule;
-    /// - evidence outside the §11 domain (a referee at 2^20 index heads), both attention rules: the CPU's void, with the
-    ///   CPU's message.
+    /// - a key outside the §11 domain made by the referee's own arithmetic (a referee at 2^20 index heads), both
+    ///   attention rules: the CPU's `RefereeFailure::Unexpected`, with the CPU's message.
     ///
     /// Then `without_backend` must restore the switch after an unwind (the next run reaches the device again).
     #[test]
@@ -1618,26 +1690,40 @@ mod tests {
             let ev = evidence_for_token(&s.shape, &own, &known, q);
             let c = ctx(rr, tokens_x, 0, &s.passes, posts_x, 1, k);
             let (shape, request) = (s.shape, &rr.request);
-            cases.push((format!("the token rule, {what}"), Box::new(move |m: &Model| adjudicate_token(m, &c, request, &shape, &known, q, &ev))));
+            cases.push((format!("the token rule, {what}"), Box::new(move |m: &Model| run_guarded(|| adjudicate_token(m, &c, request, &shape, &known, q, &ev)))));
         }
-        // Evidence outside the §11 domain: a referee (and its anchor) at 2^20 index heads, as
-        // `a_replayed_key_outside_the_domain_voids_both_attention_rules`.
+        // A defect: a referee (and its anchor) at 2^20 index heads computes a key outside the §11 domain, an internal
+        // assertion, as `a_replayed_key_outside_the_domain_is_a_referee_failure_on_both_attention_rules`.
         let heads = 1usize << 20;
-        let mut void_cases: Vec<RuleRun<'_>> = Vec::new();
+        let mut defect_cases: Vec<RuleRun<'_>> = Vec::new();
         for target in [Node::Layer(l_dsa as u32), Node::Mid(last, l_dsa as u32)] {
             let (node, digest, known, ev) = at_rule(target);
             let (c, shape) = (&c, &s.shape);
-            void_cases.push((format!("out of the domain, {node:?}"), Box::new(move |m: &Model| adjudicate(m, c, shape, &known, node, digest, &ev))));
+            defect_cases.push((format!("a computed key outside the domain, {node:?}"), Box::new(move |m: &Model| adjudicate(m, c, shape, &known, node, digest, &ev))));
         }
         under_failing_devices(&mut referee, &model, &cases);
-        let mut void_ref = crate::honest::load_model_dsa_rooted(Some(2));
-        let mut void_cpu = crate::honest::load_model_dsa_rooted(Some(2));
-        void_ref.cfg.dsa.as_mut().expect("dsa").index_num_heads = heads;
-        void_cpu.cfg.dsa.as_mut().expect("dsa").index_num_heads = heads;
-        for (label, rule) in &void_cases {
-            assert!(matches!(rule(&void_cpu), Err(Invalid::OutOfDomain(_))), "{label}: the premise: the anchor voids");
+        let mut defect_ref = crate::honest::load_model_dsa_rooted(Some(2));
+        let mut defect_cpu = crate::honest::load_model_dsa_rooted(Some(2));
+        defect_ref.cfg.dsa.as_mut().expect("dsa").index_num_heads = heads;
+        defect_cpu.cfg.dsa.as_mut().expect("dsa").index_num_heads = heads;
+        for (label, rule) in &defect_cases {
+            assert!(matches!(rule(&defect_cpu), Err(RefereeFailure::Unexpected(_))), "{label}: the premise: the anchor fails, unexpectedly");
         }
-        under_failing_devices(&mut void_ref, &void_cpu, &void_cases);
+        under_failing_devices(&mut defect_ref, &defect_cpu, &defect_cases);
+
+        // A bug inside the rule's run fires on the device's attempt and on the CPU's: the CPU's failure is the referee's
+        // (`Unexpected`), handed on by the guard, after the backend's run is discarded.
+        let (dev, _, _) = Failing::new(u64::MAX, false);
+        referee.set_backend(Box::new(dev));
+        let (label, rule) = &cases[0];
+        seeded::PANIC.set(true);
+        let got = rule(&referee);
+        seeded::PANIC.set(false);
+        assert!(matches!(&got, Err(RefereeFailure::Unexpected(m)) if m.contains("a seeded bug")), "{label}: a bug on both runs: {got:?}");
+        match referee.backend_run() {
+            BackendRun::CpuAfterBackend(why) if why.contains("a seeded bug") => {}
+            run => panic!("{label}: a bug on both runs ran {run:?}"),
+        }
 
         // `without_backend` restores the switch after an unwind: the next run reaches the device and rules on it.
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| referee.without_backend(|| panic!("an unwind inside without_backend"))));
@@ -1647,6 +1733,55 @@ mod tests {
         let (label, rule) = &cases[0];
         assert_eq!(rule(&referee), rule(&model), "{label}: after an unwind");
         assert!(calls.get() >= 1 && referee.backend_run() == BackendRun::Backend, "{label}: after an unwind the device is off ({} calls, {:?})", calls.get(), referee.backend_run());
+    }
+
+    /// **After a failed device, the CPU's answer is the referee's, a void included** ([`ruled`]). No void a test can
+    /// reach comes after a device call (the one domain check after the arithmetic, the draw counter's, needs 2^32
+    /// passes), so a scripted run stands in for a rule that reaches the device first:
+    /// - it panics on the device and voids on the CPU: the CPU's void, `Ok(Err(_))` through the guard, never the
+    ///   device's panic and never `Unexpected`;
+    /// - it voids on the device and rules on the CPU: the CPU's ruling.
+    ///
+    /// Each names `CpuAfterBackend` with the device's reason, and the CPU reruns the whole rule once.
+    #[test]
+    fn after_a_failed_device_the_cpus_void_or_ruling_is_the_referees() {
+        use kanonic_machine::model::BackendRun;
+        let mut referee = crate::honest::load_model_dsa_rooted(Some(2));
+        let (dev, _, _) = Failing::new(u64::MAX, false);
+        referee.set_backend(Box::new(dev));
+        let attempts = std::cell::Cell::new(0u32);
+        let void = Invalid::Inputs("a void the CPU's run finds");
+        let got = run_guarded(|| {
+            ruled(&referee, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    panic!("a device error inside the rule's run");
+                }
+                Err(void.clone())
+            })
+        });
+        assert_eq!(got, Ok(Err(void.clone())), "a failed device, then the CPU's void");
+        assert_eq!(attempts.get(), 2, "a failed device, then the CPU's void: the CPU reran the whole rule once");
+        match referee.backend_run() {
+            BackendRun::CpuAfterBackend(why) if why.contains("a device error inside the rule's run") => {}
+            run => panic!("a failed device, then the CPU's void, ran {run:?}"),
+        }
+        attempts.set(0);
+        let got = run_guarded(|| {
+            ruled(&referee, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    return Err(Invalid::Inputs("a void on the device"));
+                }
+                Ok(Ruling::Refuted)
+            })
+        });
+        assert_eq!(got, Ok(Ok(Ruling::Refuted)), "a void on the device, then the CPU's ruling");
+        assert_eq!(attempts.get(), 2, "a void on the device, then the CPU's ruling: the CPU reran the whole rule once");
+        match referee.backend_run() {
+            BackendRun::CpuAfterBackend(why) if why.contains("a void on the device") => {}
+            run => panic!("a void on the device, then the CPU's ruling, ran {run:?}"),
+        }
     }
 
     /// The decision score rule under the backend rule (as `a_backend_answer_counts_only_when_it_is_a_ruling`), on the
@@ -1692,15 +1827,15 @@ mod tests {
             let (c, shape, known, ev) = (&c, &s.shape, &known, &ev);
             cases.push((format!("the score rule, {what}"), Box::new(move |m: &Model| adjudicate_score(m, c, shape, known, q, &[7, 11], 4096, &claimed, ev))));
         }
-        assert_eq!(cases[1].1(&model), Ok(Ruling::Fraud { what: "score" }), "the premise: the forged score convicts");
+        assert_eq!(cases[1].1(&model), Ok(Ok(Ruling::Fraud { what: "score" })), "the premise: the forged score convicts");
         under_failing_devices(&mut referee, &model, &cases);
     }
 
     /// **A referee whose weight sources fail DURING the rule could not rule.** On the fixture's FFN rule
     /// at an MoE layer, the referee's piece is loaded through `VerifiedFiles` over the fixture's files, served by a
     /// source that corrupts every 1 MiB group no eager tensor shares: the load succeeds, and the experts the router
-    /// picks fail their check when they are decoded during the rule. `adjudicate` UNWINDS with `Unavailable`: never a
-    /// void, never a ruling. Over the honest source the same rule is Refuted.
+    /// picks fail their check when they are decoded during the rule. `adjudicate` returns `RefereeFailure::Unavailable`:
+    /// never a void, never a ruling. Over the honest source the same rule is Refuted.
     #[test]
     fn a_referee_whose_sources_fail_during_the_rule_could_not_rule() {
         use kanonic_commit::{commit_checkpoint_with_nodes, DirSource, VerifiedFiles, WeightSource, COMMITMENT_FILE, MERKLE_NODES_FILE, MERKLE_NODES_GROUP};
@@ -1786,16 +1921,30 @@ mod tests {
         assert_eq!(node, target, "the premise: the descent reaches the FFN rule");
         let ev = evidence_for(&c2, &s.shape, &own, d.known(), node);
         let honest = referee(Arc::new(std::sync::Mutex::new(BTreeSet::new())));
-        assert_eq!(adjudicate(&honest, &c2, &s.shape, d.known(), node, digest, &ev), Ok(Ruling::Refuted), "over the honest source");
+        assert_eq!(adjudicate(&honest, &c2, &s.shape, d.known(), node, digest, &ev), Ok(Ok(Ruling::Refuted)), "over the honest source");
         let failing_bad = Arc::new(std::sync::Mutex::new(bad.clone()));
         let failing = referee(failing_bad.clone());
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adjudicate(&failing, &c2, &s.shape, d.known(), node, digest, &ev)));
-        let payload = match got {
-            Ok(r) => panic!("the referee ruled or voided with its sources failing: {r:?}"),
-            Err(p) => p,
-        };
-        let u = payload.downcast_ref::<kanonic_load::files::Unavailable>().expect("the payload is Unavailable");
-        assert!(u.0.contains("model.safetensors"), "{}", u.0);
+        match adjudicate(&failing, &c2, &s.shape, d.known(), node, digest, &ev) {
+            Err(RefereeFailure::Unavailable(m)) => assert!(m.contains("model.safetensors"), "{m}"),
+            other => panic!("the referee ruled, voided or failed otherwise with its sources failing: {other:?}"),
+        }
+        // On a backend: a device that never fails meets the failing source in its own run, and a device failing at its
+        // first call hands the rule to the CPU, which meets it: either way `Unavailable`, never the CPU's void or ruling.
+        let mut on_device = referee(failing_bad.clone());
+        for fail_at in [u64::MAX, 1] {
+            let (dev, _, _) = Failing::new(fail_at, false);
+            on_device.set_backend(Box::new(dev));
+            match adjudicate(&on_device, &c2, &s.shape, d.known(), node, digest, &ev) {
+                Err(RefereeFailure::Unavailable(m)) => assert!(m.contains("model.safetensors"), "a device failing at {fail_at}: {m}"),
+                other => panic!("a device failing at {fail_at}, its sources failing: {other:?}"),
+            }
+            if fail_at == 1 {
+                match on_device.backend_run() {
+                    kanonic_machine::model::BackendRun::CpuAfterBackend(why) if why.contains("the fake device failed") => {}
+                    run => panic!("the premise: the device failed first and the CPU met the source, ran {run:?}"),
+                }
+            }
+        }
         // **The one-game retry:** the SAME mutable `Game`, driven through real reveals and
         // points to the FFN rule, keeps its phase and owing party when the source fails, and the identical bytes rule
         // once the source is repaired — the fresh CPU control's ruling, not a cached failure.
@@ -1830,25 +1979,22 @@ mod tests {
         assert!(matches!(phase, crate::game::Phase::AwaitEvidence { .. }) && owes == Some(crate::game::Party::Challenger), "the premise: the challenger owes the evidence");
         let bytes = crate::moves::encode_evidence(&model.cfg, &ev).expect("canonical evidence");
         assert_eq!(g.evidence_len(), Some(bytes.len() as u64), "the evidence is the game's awaited layout");
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.submit_bytes(&failing, &bytes)));
-        let payload = match got {
-            Ok(o) => panic!("the game ruled with its source failing: {o:?}"),
-            Err(p) => p,
-        };
-        let u = payload.downcast_ref::<kanonic_load::files::Unavailable>().expect("the game's submit unwinds with the typed Unavailable");
-        assert!(u.0.contains("model.safetensors"), "{}", u.0);
+        match g.submit_bytes(&failing, &bytes) {
+            Err(RefereeFailure::Unavailable(m)) => assert!(m.contains("model.safetensors"), "{m}"),
+            other => panic!("the game ruled, voided or failed otherwise with its source failing: {other:?}"),
+        }
         assert_eq!((g.phase(), g.owes()), (phase, owes), "a failed submit changes neither the phase nor the owing party");
         // Repair the source and resubmit the identical bytes to the SAME game and model.
         failing_bad.lock().expect("the bad set").clear();
-        let outcome = g.submit_bytes(&failing, &bytes).expect("the repaired source rules");
+        let outcome = g.submit_bytes(&failing, &bytes).expect("the repaired source does not fail").expect("the repaired source rules");
         let mut control = open();
-        let expected = control.submit_bytes(&honest, &bytes).expect("the fresh CPU game rules");
+        let expected = control.submit_bytes(&honest, &bytes).expect("the fresh CPU game does not fail").expect("the fresh CPU game rules");
         assert_eq!(outcome, expected, "the same game's terminal ruling is the fresh CPU control's");
         assert_eq!(outcome, crate::game::Outcome::Refuted { trench: j, at: crate::game::At::Node(target) }, "the honest fixture's evidence is refuted");
         // The addendum's adjudication retry stays: the same evidence, the same model.
         assert_eq!(
             adjudicate(&failing, &c2, &s.shape, d.known(), node, digest, &ev),
-            Ok(Ruling::Refuted),
+            Ok(Ok(Ruling::Refuted)),
             "the repaired source, the same evidence and model: the fresh CPU ruling"
         );
         eprintln!("layer {l}'s FFN rule: Refuted over the honest source; {} expert-only groups corrupted: could not rule; repaired and resubmitted: Refuted", bad.len());
@@ -1920,7 +2066,7 @@ mod tests {
                     transcript.extend_from_slice(&crate::moves::encode_evidence(game.cfg(), &ev).expect("canonical evidence"));
                     assert_eq!(
                         game.submit(&model, &ev),
-                        Ok(Outcome::Fraud { trench: m, at: At::Node(Node::Pos), what: "position" }),
+                        Ok(Ok(Outcome::Fraud { trench: m, at: At::Node(Node::Pos), what: "position" })),
                         "the forged position, at the Pos rule"
                     );
                     assert!(moves > 0, "the descent took moves");
@@ -1929,9 +2075,16 @@ mod tests {
                     let none = AuthorizedStartRoots::new();
                     let (_, _, _, expected, left) =
                         crate::transcript::needs_decision_with_size(&stream, &crate::harness::TRUSTED, &model.cfg, &none, &transcript)
+                            .expect("the referee does not fail")
                             .expect("the decision trench transcript replays");
                     assert_eq!(left as u64, expected, "the last move's size is the game's");
+                    // A bug inside the rule's run: the decision transcript's referee fails (`Unexpected`).
+                    seeded::PANIC.set(true);
+                    let failed = crate::transcript::verify_decision(&stream, &crate::harness::TRUSTED, &model.cfg, &none, &model, &transcript);
+                    seeded::PANIC.set(false);
+                    assert!(matches!(failed, Err(RefereeFailure::Unexpected(_))), "a bug in the rule: {failed:?}");
                     let ruling = crate::transcript::verify_decision(&stream, &crate::harness::TRUSTED, &model.cfg, &none, &model, &transcript)
+                        .expect("the referee does not fail")
                         .expect("the transcript rules");
                     assert_eq!(ruling, Outcome::Fraud { trench: m, at: At::Node(Node::Pos), what: "position" });
                     return;
@@ -1980,7 +2133,7 @@ mod tests {
         assert_eq!(honest.iter().sum::<u32>(), 65_536, "the premise: the honest score sums to one");
         assert_eq!(
             adjudicate_score(&model, &c, &s.shape, &known, q, &[7, 11], 4096, &honest, &ev),
-            Ok(Ruling::Refuted),
+            Ok(Ok(Ruling::Refuted)),
             "the honest score"
         );
         let mut forged = honest.clone();
@@ -1988,7 +2141,7 @@ mod tests {
         forged[1] -= 1;
         assert_eq!(
             adjudicate_score(&model, &c, &s.shape, &known, q, &[7, 11], 4096, &forged, &ev),
-            Ok(Ruling::Fraud { what: "score" }),
+            Ok(Ok(Ruling::Fraud { what: "score" })),
             "a forged score"
         );
         // The option ORDER is part of the rule: the honest vector under another order is not the same score.
@@ -1996,11 +2149,11 @@ mod tests {
         swapped.swap(0, 1);
         assert_eq!(
             adjudicate_score(&model, &c, &s.shape, &known, q, &[11, 7], 4096, &swapped, &ev),
-            Ok(Ruling::Refuted),
+            Ok(Ok(Ruling::Refuted)),
             "the same masses in the request's other order"
         );
         // The score is at the claim's last pass: any other pass is not a score point.
-        assert_eq!(adjudicate_score(&model, &c, &s.shape, &known, q - 1, &[7, 11], 4096, &honest, &ev), Err(Invalid::NoToken), "not the last pass");
+        assert_eq!(adjudicate_score(&model, &c, &s.shape, &known, q - 1, &[7, 11], 4096, &honest, &ev), Ok(Err(Invalid::NoToken)), "not the last pass");
     }
 
     /// **The score game** (spec §8.8): a decision claim's score is a rule point a game opens on. The honest score is
@@ -2057,9 +2210,15 @@ mod tests {
         let ev = evidence_for_token(&s.shape, &own, &known, q);
         let authorized = AuthorizedStartRoots::new();
         let mut game = ScoreGame::open(&stream, &crate::harness::TRUSTED, &model.cfg, &authorized).expect("the score game opens");
+        // A bug inside the rule's run: the referee's failure, and the score game waits for the same evidence.
+        seeded::PANIC.set(true);
+        let failed = game.submit(&model, &ev);
+        seeded::PANIC.set(false);
+        assert!(matches!(failed, Err(RefereeFailure::Unexpected(_))), "a bug in the score rule: {failed:?}");
+        assert!(matches!(game.phase(), crate::game::Phase::AwaitEvidence { .. }), "the score game waits");
         assert_eq!(
             game.submit(&model, &ev),
-            Ok(Outcome::Refuted { trench: m, at: crate::game::At::Score(n - 1) }),
+            Ok(Ok(Outcome::Refuted { trench: m, at: crate::game::At::Score(n - 1) })),
             "the honest score"
         );
         assert!(game.needs().is_none() && game.evidence_len().is_none(), "once ruled, the game awaits nothing");
@@ -2070,14 +2229,14 @@ mod tests {
         let mut g2 = ScoreGame::open(&stream_of(forged), &crate::harness::TRUSTED, &model.cfg, &authorized).expect("opens");
         assert_eq!(
             g2.submit(&model, &ev),
-            Ok(Outcome::Fraud { trench: m, at: crate::game::At::Score(n - 1), what: "score" }),
+            Ok(Ok(Outcome::Fraud { trench: m, at: crate::game::At::Score(n - 1), what: "score" })),
             "a forged score"
         );
         // Void evidence: a moved input does not authenticate, the move stays owed.
         let mut g3 = ScoreGame::open(&stream, &crate::harness::TRUSTED, &model.cfg, &authorized).expect("opens");
         let mut bad = ev.clone();
         bad.inputs[0].values[0] ^= 1;
-        assert!(matches!(g3.submit(&model, &bad), Err(Void::Evidence(_))), "void evidence is not a ruling");
+        assert!(matches!(g3.submit(&model, &bad), Ok(Err(Void::Evidence(_)))), "void evidence is not a ruling");
         assert!(matches!(g3.phase(), crate::game::Phase::AwaitEvidence { .. }), "the move stays owed");
     }
 }

@@ -383,7 +383,7 @@ fn a_transcript_is_bounded_by_the_size_the_game_derives() {
     let cfg_path = root().join(kanonic_dispute::honest::MachinePaths::fixture().ckpt.join("config.json"));
     let cfg = kanonic_load::config::K3Config::from_file(&cfg_path).expect("the config");
     let authorized = kanonic_dispute::start_roots::AuthorizedStartRoots::default();
-    let (_, _, _, expected, left) = kanonic_dispute::transcript::needs_decision_with_size(&stream, &model_root_t, &cfg, &authorized, &honest).expect("the moves derive");
+    let (_, _, _, expected, left) = kanonic_dispute::transcript::needs_decision_with_size(&stream, &model_root_t, &cfg, &authorized, &honest).expect("the referee does not fail").expect("the moves derive");
     let derived = (honest.len() - left) as u64 + expected;
     assert_eq!(derived, honest.len() as u64, "the premise: the derived size IS this transcript's length");
     // The same transcript, extended (sparsely) to 2 GiB: refused by the DERIVED length, before the tail is read.
