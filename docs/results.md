@@ -63,10 +63,10 @@ small widths, with seeded weights, written to `out/` on first use (`kanonic-fixt
 **The spec root** of this tree is `9379c820d7f47189e855540ccedc49685e084b4742c3788e37dfb701b93d61b8` (`kanonic_machine::spec::spec_hash`; the test
 `docs_results_states_this_trees_spec_root` checks this line).
 
-**The test suites** (`RUST_TEST_THREADS=1 cargo test --release`): 421 tests pass, and 28 are ignored by default
+**The test suites** (`RUST_TEST_THREADS=1 cargo test --release`): 429 tests pass, and 28 are ignored by default
 (opt-in tests that need a file the model's publisher ships, a C compiler or a GPU, and probes). By crate:
-`kanonic-dispute` 113, `kanonic-machine` 113, `kanonic-gpu` 64, `kanonic-cli` 56 (the roles through the binaries,
-below), `kanonic-load` 23, `kanonic-commit` 13, `kanonic-fixture` 13, `kanonic-api` 8, `kanonic-tokenizer` 7,
+`kanonic-dispute` 116, `kanonic-machine` 114, `kanonic-gpu` 64, `kanonic-cli` 59 (the roles through the binaries,
+below), `kanonic-load` 24, `kanonic-commit` 13, `kanonic-fixture` 13, `kanonic-api` 8, `kanonic-tokenizer` 7,
 `kanonic-lutgen` 4, `kanonic-tags` 4, `kanonic-tree` 3.
 
 **The roles through the binaries** (`cargo test --release -p kanonic-cli`) run `kanonic` as separate processes, and
