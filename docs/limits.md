@@ -140,8 +140,8 @@ cards ([results](results.md)). The C kernels are checked against the machine by 
   have their own sets, run by the standalone checker (`kanonic-gpu-check --mid --kda`). `kanonic-gpu-check --qualify
   DIR` runs the qualification alone on a card, and with `--wrong-readback N` alters one readback, which must then fail
   at that kernel and record.
-- **A GPU referee's answer counts only when it is a ruling;** on anything else the CPU runs the whole rule
-  (`SECURITY_CONSIDERATIONS.md` §1, §4).
+- **A GPU referee's answer counts only when it is a ruling;** on anything else the CPU runs the whole rule, except a
+  weight source that fails, which the CPU shares: the referee could not rule (`SECURITY_CONSIDERATIONS.md` §1, §4).
 - **The FP64 dense route** (`--gpu-fp64 1`, cuBLAS) is opt-in: for chunks of 512 tokens or more, it is checked against
   the integer route on its first use and its exactness bound (every partial sum below 2^53) on every call. A C probe of
   the same calls measured a layer's dense products 6.9× faster at 2,048 tokens on an H100. A run that holds it reports its DGEMM calls and its

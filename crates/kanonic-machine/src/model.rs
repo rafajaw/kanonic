@@ -314,7 +314,8 @@ pub struct Model {
 
 /// **What a referee's run of one rule computed on**: set by `kanonic_dispute::adjudicate` and its siblings,
 /// read with [`Model::backend_run`]. The backend's answer counts only when it is a RULING; on anything else the whole
-/// rule runs again on this CPU, from the evidence, and the CPU's answer is the referee's.
+/// rule runs again on this CPU, from the evidence, and the CPU's answer is the referee's, except a weight source that
+/// fails: the CPU shares it, so the referee could not rule without a rerun.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendRun {
     /// No backend is installed: the CPU ran the rule.

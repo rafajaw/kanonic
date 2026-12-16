@@ -29,8 +29,10 @@
 //!
 //! `--gpu PTX|host` is the referee's choice of where the rule runs: the GPU, or the host device that checks the
 //! GPU backend's bookkeeping. The GPU's answer counts only when it is a ruling. On anything else (a device error, memory
-//! it refuses, any failure of its run, a void) `adjudicate` runs the WHOLE rule again on this CPU, and the CPU's answer
-//! is the verifier's, with the same exit codes. A GPU that does not open: the CPU rules. A line says which ran:
+//! it refuses, any other failure of its run, a void) `adjudicate` runs the WHOLE rule again on this CPU, and the CPU's
+//! answer is the verifier's, with the same exit codes. A weight source that fails is not the GPU's failure: the CPU
+//! reads the same sources, so the referee could not rule (exit 3) without a rerun. A GPU that does not open: the CPU
+//! rules. A line says which ran:
 //! ```text
 //!   verifier: ruled on the GPU
 //!   verifier: the CPU's run decides: the GPU's run gave no ruling (WHY)

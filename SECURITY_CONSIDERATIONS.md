@@ -51,9 +51,11 @@ Read with:
 - **The referee's backend changes no outcome it signals a failure for.** A referee may run its rules on this CPU or on
   a GPU (`Model::set_backend`; `kanonic verify --gpu`):
   - the GPU's answer counts only when it is a ruling;
-  - on anything else (a device error, memory the device refused, any failure of its run, a void), `adjudicate` runs
-    the WHOLE rule again on the CPU, from the evidence, and the CPU's answer is the referee's. So a GPU referee voids
-    exactly where a CPU referee does;
+  - on anything else (a device error, memory the device refused, any other failure of its run, a void), `adjudicate`
+    runs the WHOLE rule again on the CPU, from the evidence, and the CPU's answer is the referee's. So a GPU referee
+    voids exactly where a CPU referee does;
+  - a weight source that fails is not the GPU's failure: the CPU reads the same sources, so the referee could not rule,
+    with no rerun (§4, the weights);
   - each rule's GPU run starts from an empty device, so what it needs there never depends on earlier disputes. If a
     free itself fails during that release, the device can keep buffers the backend no longer tracks: the backend is
     then RETIRED (`GpuBackend::is_retired`), refuses every later release, and so every later rule on it runs on the
@@ -259,7 +261,7 @@ Scaled by that, its 1 M case would be ~0.5–1 min (derived).
 | **the piece** (storage), or **the config** | The referee's model does not hold the rule's piece, or is of another config than the game's: the referee **could not rule** (`RefereeFailure::Unavailable`, `kanonic verify` exits 3). Never a void. | No ruling. Re-run it on a referee that holds the piece. |
 | **the weights** (no source serves bytes that check against the model root) | The read fails, in a GPU's run and the CPU's alike, and the referee returns `RefereeFailure::Unavailable`: it **could not rule** (`kanonic verify` exits 3). Never a void: the evidence is not at fault. Never a ruling. | No ruling. Re-run it with other sources. |
 | **time** | The ruling is computed after your deadline. | No ruling yet, and never the owing party's silence: a submission received in time keeps its receipt and the time it had left, and is ruled again (duty 5). |
-| **a working GPU** (driver error, device memory, another program holding it) | The GPU's run gives no ruling, so `adjudicate` discards it and runs the whole rule again on the CPU, from the evidence. | **The CPU's ruling or void**, exactly a CPU referee's. It costs the GPU's time up to the failure, plus the CPU's (§2.3). |
+| **a working GPU** (driver error, device memory, another program holding it) | The GPU's run gives no ruling, so `adjudicate` discards it and runs the whole rule again on the CPU, from the evidence. | **The CPU's ruling or void**, exactly a CPU referee's, or the CPU's own failure (could not rule, or a defect: the rows above). It costs the GPU's time up to the failure, plus the CPU's (§2.3). |
 | **threads** (the operating system refuses one) | The refused worker's share of the rule runs on the calling thread: the same values, more slowly. | The ruling, later (your window, duty 4). |
 | **a working referee** (an internal assertion fires, or another panic, in the referee's run: decoding the submission, sizing it, or the rule on the CPU) | The referee returns `RefereeFailure::Unexpected` (`kanonic verify` exits 6). No legitimate path leads here: it is a defect of the referee's release or of its machine. | No ruling, and no void. Hold the dispute (duty 17). |
 | **unwinding** (built with `panic = "abort"`) | `kanonic-dispute` does not compile: the build is refused, because a failure inside a rule's run would halt the process instead of being caught. | No such referee can be built. |
@@ -296,8 +298,8 @@ WHETHER a ruling happens, never what it is (§5, duty 9).
    101 (a panic) and a killed process are no outcome at all (`docs/cli.md`, the exit table).
 6. **Size a GPU referee for the CPU's rule too.** The referee chooses its backend: the CPU (its threads,
    `--threads N`), or a GPU (`Model::set_backend` with `kanonic_gpu::backend::GpuBackend`, `kanonic verify --gpu`).
-   - Any failure of the GPU's run makes the CPU run the whole rule (§4). So a GPU referee needs the CPU referee's RAM
-     (§2.3).
+   - Any failure of the GPU's run, except a failing weight source, makes the CPU run the whole rule (§4). So a GPU
+     referee needs the CPU referee's RAM (§2.3).
    - Its window must hold a failed GPU run followed by the CPU's.
    - Never catch a ruling's panic yourself and call it a void: the core returns what is void, and its own failures,
      typed.
