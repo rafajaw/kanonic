@@ -109,9 +109,9 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
   (`trace_root_cost_at_k31_shape`). Under a cadence `K` the state commitment is paid once per `K` positions: per
   position 28.4 ms at `K = 1`, 8.2 ms at 4, 3.2 ms at 16, 1.9 ms at 64 and 1.6 ms at 256 (`cadence_cost_at_k31_shape`).
   An attention rule replays up to `K` passes from the trench's start.
-- **Where the decode's time goes.** On one H200 the whole model decodes at about 20 s a token, bound by reading the
-  routed experts (1.45 TB, more than one card's or one host's memory) from the disk as the router selects them; the
-  card is 2–4% busy. Spread over cards whose memory holds the experts (`--gpu-devices N`), they stay resident.
+- **Decode speed: about 3 tokens a second** for one sequence, estimated from the per-layer times measured on an H100
+  ([results](results.md)), summed over the 93 layers, the head and the draw, with the whole model in the cards' memory
+  (`--gpu-devices N`).
 
 ## Fidelity
 

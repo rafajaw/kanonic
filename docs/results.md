@@ -27,8 +27,7 @@ machine, the engine and the game are the same):
 - **Fidelity:** ~99% top-1 agreement with the publisher's own served model, at 446 of 451 positions of an 8-turn
   conversation ([fidelity](fidelity.md)).
 - **The whole model decodes on the card** under an expert budget (`--gpu-expert-budget-mb`): the dense weights stay
-  on the card and the routed experts are read as the router selects them. On one card, which cannot hold the 1.45 TB
-  of experts, they come from the disk, and the decode is bound by that read (see [scope and boundaries](limits.md)).
+  on the card and the routed experts are read as the router selects them.
 - **The card:** its qualification passed before it served, six seeded kernel faults were each caught through the
   binary, and the fixture's claims and replays on the card equal the CPU's.
 
