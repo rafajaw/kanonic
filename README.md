@@ -30,6 +30,11 @@ computation for every few tokens. Anyone can re-run the claim and compare. If it
 challenger and a defender narrows the disagreement down to a single value, and a **referee recomputes just that one
 piece**, holding only that piece of the model.
 
+**Two kinds of claim.** A **decision** scores 2 to 8 options you name (yes or no, approve or reject, A to H) from one
+read of the input, and posts each option's probability; no token is generated. An **answer** writes text token by
+token, like a chat. Decisions are the claim for on-chain use: one verifiable choice, with the model's weight on each
+option ([a decision claim](#a-decision-claim)).
+
 ## Why it matters
 
 - **No trust needed, and no full re-run to judge.** A false answer is shown false by recomputing one small piece of
@@ -48,6 +53,7 @@ piece**, holding only that piece of the model.
 | Highlight | What it means |
 |---|---|
 | **Fidelity** | ~99% of the time K3-Q picks exactly the word the original model picks, and where they agree it is ~99.8% sure. The rare differences are coin flips the original model itself could land either way. [How we measured fidelity →](docs/fidelity.md) |
+| **Decisions** | the model chooses among 2 to 8 options from one read of the input and posts the probability of each; nothing is generated ([spec §8.8](spec/K3Q-SPEC.md#88-the-decision-claim)) |
 | **The whole model** | the published checkpoint, byte for byte; a falsified weight convicted through the game on all 93 layers ([results](docs/results.md)) |
 | **Small proofs** | a third party re-checks a ruling in seconds, holding one piece of the model ([protocol](docs/protocol.md)) |
 | **CPU or GPUs** | the same posts on a CPU, on one GPU, or with the model split by layers across several (`--gpu-devices N`) ([cli](docs/cli.md)) |
@@ -91,6 +97,9 @@ kernel, BLAKE3, the tables' data), are in [`lean/README.md`](lean/README.md).
   dispute reaches one value.
 - **The ruling.** A referee recomputes that one value with one K3-Q rule: the embedding, one half of one layer, or the
   head. It holds only that rule's weights and derives everything else it needs from the posts.
+- **A decision claim** posts the input's trenches and, in its last post, the score. Its trenches are disputed like an
+  answer's; its score at its own rule point, where the referee recomputes the head at the claim's last pass and the
+  score from it.
 - **Anyone may defend:** every answer can be recomputed from the posts and the weights. An answer that does not
   authenticate never rules, and a refuted challenge is not a verdict on the claim. The game's moves, kept in order,
   are its **transcript**: a third party holding the posts and that one rule's weights replays it and reads the same
@@ -153,6 +162,39 @@ commercial deployments. Running it through this code binds you to that license. 
 - a product with more than 100M monthly active users or $20M monthly revenue must display "Kimi K3.1-Pro".
 
 Read the license itself; this summary is not legal advice.
+
+## A decision claim
+
+A decision names its options as **single token ids**, 2 to 8 of them, in an order the request binds. Each option is a
+token the model could write next after the input, so pick the form it would write there: `Yes` and ` Yes` (with a
+leading space) are different tokens. In K3.1 Pro's vocabulary `Yes`, `No`, `yes`, `no`, `A` to `H`, `approve`,
+`reject`, `true` and `false` are each one token, with or without a leading space, and so are the digits `0` to `9`
+without one; ` Approve`, ` Reject` and a digit after a space (` 1`) are two tokens each, so they cannot be options.
+To find an id, encode the word with `kanonic-tokenizer` (`Tokenizer::encode_text`): one id back means one token.
+
+The score posts `p_i`, the probability of option `i` **among the options asked** (Q0.16, summing to one within its
+roundings), at `--temp τ`; `--temp 0` gives the one-hot choice. It is the model's weight on each option, not a
+calibrated probability of the world.
+
+```sh
+M="--model K31_DIR --commitment k31.commit --model-root $MODEL_ROOT"   # the machine you trust
+
+# The operator: the input is the first P ids of {"ids": [...]}; the options are "Yes" and "No".
+kanonic claim $M --tokens question.json --prompt P --options 14104,4729 --temp 1.0 \
+  --state-commit-interval 64 --nonce $NONCE --posts decision/
+
+# A challenger replays the input and the score: NO DIVERGENCE (exit 0), or the post that differs (exit 1).
+kanonic challenge $M --posts decision/
+
+# If the score is forged, the game rules Fraud at the score, and anyone re-checks the ruling from its transcript,
+# holding only the head of the model.
+kanonic dispute $M --posts decision/ --operator decision/ --transcript decision.bin
+kanonic verify $M --posts decision/ --transcript decision.bin
+```
+
+`cargo test --release -p kanonic-cli --test decision` runs these steps on the synthetic fixture: an honest decision
+replays, a forged score is convicted through the game and by its transcript, and a lying challenger
+(`kanonic-tools dispute --force-score P`, disputing an honest score) is refuted.
 
 ## What's next
 
