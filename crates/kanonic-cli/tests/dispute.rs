@@ -411,3 +411,126 @@ fn a_referee_whose_model_does_not_load_could_not_rule() {
         "a model that does not load: exit {rc}, expected 3 (could not rule), not a panic: {log}"
     );
 }
+
+/// **A referee whose weight source fails DURING the rule could not rule (exit 3), through the referee-failure
+/// mapping.** The exit-3 cases above fail before any rule runs (at the load: `main`'s catch, `load_referee_model`).
+/// Here the referee's piece loads and its source fails inside the rule: a weight fault on layer 1's shared expert is
+/// convicted at layer 1's FFN rule, an MoE layer whose routed experts are read only when the router picks them, and the
+/// referee fetches from a directory whose `model.safetensors` differs from the fixture's only in the 1 MiB groups that
+/// hold routed experts' bytes and no other byte (found from the shard's own safetensors header, read here). The
+/// verifier says what it holds, then exits 3 with the mapping's line; on the host device too, where the CPU does not
+/// rerun a rule whose source failed. Over the fixture's own files the same transcript rules as the local referee does.
+#[test]
+fn a_referee_whose_source_fails_during_the_rule_could_not_rule() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    kanonic_dispute::honest::ensure_fixture();
+    let out = "out/dispute-source-fails";
+    let base = root().join(out);
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("the test's directory");
+    let p = |n: &str| format!("{out}/{n}");
+    let (posts, t) = (p("moe"), p("moe.transcript"));
+    let (rc, log) = kanonic(&[
+        "claim", "--prompt", "4", "--generate", "8", "--temp", "1.0", "--top-p", "0.9", "--state-commit-interval", "4", "--posts", &posts,
+        "--snapshot-every", "4", "--snapshots-dir", &p("moe-op"), "--trenches-dir", &p("moe-op"),
+        "--seed-fraud", "mac:model.layers.1.block_sparse_moe.shared_experts.gate_proj.weight,0,0,4096",
+    ]);
+    assert_eq!(rc, 0, "the seeded claim: {log}");
+    let (rc, log) = kanonic(&["dispute", "--posts", &posts, "--operator", &p("moe-op"), "--transcript", &t]);
+    let want = "FRAUD: trench 1, Node(Out(0, 1)): the output differs";
+    assert!(rc == 1 && log.contains(want), "the premise: the fault is convicted at layer 1's FFN rule: {log}");
+    let (rc, local) = verify_at(&posts, &t, &[]);
+    assert!(rc == 1 && ruling(&local) == ruling(&log) && local.contains("verifier: holds layer 1's FFN only"), "the control: the local referee rules: {local}");
+
+    // Two weight directories with the fixture's package: the fixture's files, and the same with a copy of the shard
+    // corrupted (one bit at each group's byte 17) in every group that holds a routed expert's bytes and no other byte.
+    let fx = root().join(common::FIXTURE);
+    let (good, bad) = (base.join("weights"), base.join("weights-experts-bad"));
+    for d in [&good, &bad] {
+        std::fs::create_dir_all(d).expect("a weight directory");
+    }
+    let (rc, log) = kanonic(&["model-root", common::FIXTURE, "--out", &p("weights/commit.json"), "--nodes", &p("weights/merkle-nodes.bin")]);
+    assert_eq!(rc, 0, "kanonic model-root on the fixture: {log}");
+    for f in ["commit.json", "merkle-nodes.bin"] {
+        std::fs::copy(good.join(f), bad.join(f)).expect("the package");
+    }
+    for f in ["config.json", "model.safetensors.index.json"] {
+        std::os::unix::fs::symlink(fx.join(f), good.join(f)).expect("link the fixture's file");
+        std::os::unix::fs::symlink(fx.join(f), bad.join(f)).expect("link the fixture's file");
+    }
+    let shard = fx.join("model.safetensors");
+    std::os::unix::fs::symlink(&shard, good.join("model.safetensors")).expect("link the fixture's shard");
+    let len = std::fs::metadata(&shard).expect("the shard's length").len();
+    let mut f = std::fs::File::open(&shard).expect("the shard");
+    let mut n8 = [0u8; 8];
+    f.read_exact(&mut n8).expect("the header's length");
+    let n = u64::from_le_bytes(n8);
+    let mut h = vec![0u8; n as usize];
+    f.read_exact(&mut h).expect("the header");
+    let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&h).expect("the header's JSON");
+    let group = kanonic_commit::MERKLE_NODES_GROUP;
+    let groups = |s: u64, e: u64| (s / group)..e.div_ceil(group);
+    let mut other: std::collections::BTreeSet<u64> = groups(0, 8 + n).collect();
+    let mut experts: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
+    for (name, v) in header.iter().filter(|(name, _)| *name != "__metadata__") {
+        let o: Vec<u64> = v["data_offsets"].as_array().expect("its offsets").iter().map(|x| x.as_u64().expect("an offset")).collect();
+        let expert = name.contains(".experts.") && (name.ends_with(".weight_packed") || name.ends_with(".weight_scale"));
+        for g in groups(8 + n + o[0], 8 + n + o[1]) {
+            if expert {
+                experts.entry(g).or_default().push(name.clone());
+            } else {
+                other.insert(g);
+            }
+        }
+    }
+    let corrupt: Vec<u64> = experts.keys().copied().filter(|g| !other.contains(g)).collect();
+    assert!(
+        corrupt.iter().any(|g| experts[g].iter().all(|name| name.contains(".layers.1."))),
+        "the premise: a corrupted group holds only layer 1's routed experts: {corrupt:?}"
+    );
+    let copy = bad.join("model.safetensors");
+    std::fs::copy(&shard, &copy).expect("a copy of the shard");
+    let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&copy).expect("the copy");
+    for g in &corrupt {
+        let at = g * group + 17;
+        assert!(at < len, "group {g}'s byte {at} is inside the shard");
+        let mut b = [0u8; 1];
+        w.seek(SeekFrom::Start(at)).and_then(|_| w.read_exact(&mut b)).expect("read the byte");
+        b[0] ^= 0x01;
+        w.seek(SeekFrom::Start(at)).and_then(|_| w.write_all(&b)).expect("write the byte");
+    }
+    drop(w);
+
+    let trusted = common::fixture_root_hex();
+    let weights = |dir: &Path| vec!["--weights".to_string(), dir.to_str().expect("utf-8").to_string(), "--model-root".to_string(), trusted.clone()];
+    let (rc, log) = verify_at(&posts, &t, &weights(&good));
+    assert!(rc == 1 && ruling(&log) == ruling(&local), "the clean replay: the fixture's files rule as the local referee: {log}");
+    for device in [None, Some("host")] {
+        let mut args = weights(&bad);
+        if let Some(d) = device {
+            args.extend(["--gpu".to_string(), d.to_string()]);
+        }
+        let (rc, log) = verify_at(&posts, &t, &args);
+        let holds = log.find("verifier: holds layer 1's FFN only");
+        let failed = log.find("COULD NOT RULE: `model.safetensors` bytes ");
+        let calls: u64 = log.lines().find_map(|l| l.strip_prefix("verifier: the host device made ")?.strip_suffix(" memory calls")?.parse().ok()).unwrap_or(0);
+        assert!(
+            rc == 3
+                && matches!((holds, failed), (Some(h), Some(f)) if h < f)
+                && log.contains("does not hash to its node")
+                && log.contains("No ruling and no void: the same move goes to a referee that can rule.")
+                && !["FRAUD", "REFUTED", "VOID", "the CPU's run decides"].iter().any(|x| log.contains(x))
+                && (device.is_none() || (log.contains("verifier: rules on the GPU backend over the host device") && calls >= 1)),
+            "{device:?}: the source fails inside the rule: exit {rc}, expected 3 through the mapping, after the load: {log}"
+        );
+        eprintln!("{device:?}: exit 3 through the mapping after the load; corrupted groups {corrupt:?}; device memory calls {calls}");
+    }
+}
+
+/// `kanonic verify` on a posts directory and a transcript, with `extra` flags (a machine, a device).
+fn verify_at(posts: &str, transcript: &str, extra: &[String]) -> (i32, String) {
+    let mut args: Vec<String> = ["verify", "--posts", posts, "--transcript", transcript].iter().map(|s| s.to_string()).collect();
+    args.extend(extra.iter().cloned());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    kanonic(&refs)
+}

@@ -62,9 +62,9 @@ small widths, with seeded weights, written to `out/` on first use (`kanonic-fixt
 **The spec root** of this tree is `9379c820d7f47189e855540ccedc49685e084b4742c3788e37dfb701b93d61b8` (`kanonic_machine::spec::spec_hash`; the test
 `docs_results_states_this_trees_spec_root` checks this line).
 
-**The test suites** (`RUST_TEST_THREADS=1 cargo test --release`): 429 tests pass, and 28 are ignored by default
+**The test suites** (`RUST_TEST_THREADS=1 cargo test --release`): 430 tests pass, and 28 are ignored by default
 (opt-in tests that need a file the model's publisher ships, a C compiler or a GPU, and probes). By crate:
-`kanonic-dispute` 116, `kanonic-machine` 114, `kanonic-gpu` 64, `kanonic-cli` 59 (the roles through the binaries,
+`kanonic-dispute` 116, `kanonic-machine` 114, `kanonic-gpu` 64, `kanonic-cli` 60 (the roles through the binaries,
 below), `kanonic-load` 24, `kanonic-commit` 13, `kanonic-fixture` 13, `kanonic-api` 8, `kanonic-tokenizer` 7,
 `kanonic-lutgen` 4, `kanonic-tags` 4, `kanonic-tree` 3.
 
@@ -104,6 +104,9 @@ below), `kanonic-load` 24, `kanonic-commit` 13, `kanonic-fixture` 13, `kanonic-a
   - the same transcripts verified by a referee that keeps no weights (`--weights DIR --model-root HEX`): the same
     ruling from fetched and checked bytes; corrupted weights, or a `config.json` one space longer: could not rule
     (exit 3), never a ruling; the package kept and the shard alone served: the same ruling;
+  - a referee whose weight source fails inside the rule: the piece loads, and the routed experts an MoE layer's FFN
+    rule reads do not check (only groups that hold nothing but routed experts are corrupted): could not rule (exit 3),
+    on the CPU and on `--gpu host` (the CPU does not rerun it); the honest files: the same ruling;
 - a claim from an authorized start (a 3-token prefix): admitted under the verifier's set and refused without it, a
   fault convicted by a rule that reads the authorized start's state, and a forced token challenge refuted
   (`--test start_roots`);

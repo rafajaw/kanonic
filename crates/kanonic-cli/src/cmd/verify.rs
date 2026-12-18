@@ -428,9 +428,10 @@ mod tests {
 
     /// **The referee's failure has its own exits** (`docs/cli.md`): could not rule is 3, `COULD NOT RULE`; a defect is
     /// 6, `REFEREE DEFECT`, with its hint in the line. `verify` and `dispute` exit through this one mapping on every
-    /// `Err` of a ruling or a preflight. The binary's own tests reach 3 only through the load-time exits (`main`'s
-    /// catch, `load_referee_model`), which print `COULD NOT RULE` too, and no build carries a trigger for a 6: so both
-    /// codes are pinned here, and the real wrapper's print and exit in a child process (the next test).
+    /// `Err` of a ruling or a preflight. The binary reaches 3 through this mapping when a weight source fails inside
+    /// the rule (`tests/dispute.rs`, `a_referee_whose_source_fails_during_the_rule_could_not_rule`); no build carries
+    /// a trigger for a 6: so both codes are pinned here, and the real wrapper's print and exit in a child process (the
+    /// next test).
     #[test]
     fn a_referee_failure_exits_3_when_it_could_not_rule_and_6_on_a_defect() {
         use kanonic_dispute::adjudicate::RefereeFailure;
