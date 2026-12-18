@@ -198,8 +198,12 @@ replays, a forged score is convicted through the game and by its transcript, and
 
 ## What's next
 
-More supported models, each a machine of its own with its own spec; and `kanonic-chain`, a separate repository that
-settles disputes on-chain using this core.
+- **Speed, first.** Decoding fast enough for interactive chat: each layer run on the card in a few launches with no
+  trips to the host, the attention's selection and the expert products kept on the card, the whole model resident
+  across several cards, and requests batched for throughput. The outputs stay the same bytes: the arithmetic is
+  exact, and every kernel is held to the CPU's results.
+- **More supported models**, each a machine of its own with its own spec.
+- **`kanonic-chain`**, a separate repository that settles disputes on-chain using this core.
 
 ## Docs
 
