@@ -300,6 +300,9 @@ pub struct Model {
     pub lazy_kv_derived: std::cell::Cell<u64>,
     /// The cached keys the DSA indexer has scored ([`Model::select_dsa`]), counted for tests and benchmarks.
     pub dsa_rows_scored: std::cell::Cell<u64>,
+    /// The token passes of the `step_chunk_with` in progress, one id a token (`pass_of`), and the last id handed out.
+    passes: std::cell::RefCell<Vec<u64>>,
+    pass_seq: std::cell::Cell<u64>,
     /// The most rows a lazy replay derives in ONE `kv_b_proj` product ([`Model::derive_kv_many`]): 256 (a batch's
     /// products are then at most ~75 MB at K3.1, and a GPU backend's `bf16_many` stays on its integer route). Tests
     /// lower it to cross the batch boundary; 1 is the one-row-at-a-time path exactly. Values never depend on it.
@@ -333,6 +336,11 @@ pub enum BackendRun {
 /// What [`MatmulBackend::layer_device`] is given for ONE KDA + MoE layer of one token.
 pub struct LayerDeviceArgs<'a, 'm> {
     pub layer: usize,
+    /// The token pass this layer belongs to: unique per `Model` for each token a `step_chunk_with` steps, the same for
+    /// every layer of that token; 0 when unknown. Within one pass `b_list` only grows (a snapshot, once pushed, never
+    /// changes), and a whole layer's `p` is the previous layer's output, so a backend may keep them on its device across
+    /// the pass's layers. With 0 it keeps nothing.
+    pub pass: u64,
     /// `layer ≡ 0 mod attn_res_block_size`: the residual restarts from the attention's output, and the post-attention
     /// mix also reads the layer's own input (`p`). Ignored for the FFN half alone.
     pub block_start: bool,
@@ -837,6 +845,8 @@ impl Model {
             fault_effect: std::cell::Cell::new(FaultEffect::default()),
             lazy_kv_derived: std::cell::Cell::new(0),
             dsa_rows_scored: std::cell::Cell::new(0),
+            passes: std::cell::RefCell::new(Vec::new()),
+            pass_seq: std::cell::Cell::new(0),
             lazy_kv_batch: std::cell::Cell::new(256),
             backend_off: std::cell::Cell::new(false),
             backend_run: std::cell::RefCell::new(BackendRun::Cpu),
@@ -2819,7 +2829,13 @@ impl Model {
     /// The whole layer on the device when the backend takes it: a KDA + MoE layer, no fault
     /// armed, nothing captured (the boundaries, a state snapshot callback). Returns `mid`,
     /// with `p` and `b_list` advanced exactly as the two halves advance them; `None` leaves them untouched.
-    fn layer_device_step(&self, l: usize, p: &mut Vec<i64>, b_list: &mut Vec<Vec<i64>>, st_layer: &mut LayerState, sites: &mut Sites, snapping: bool) -> Option<Vec<i64>> {
+    /// Token `t`'s pass id in the `step_chunk_with` in progress (0 outside one).
+    fn pass_of(&self, t: usize) -> u64 {
+        self.passes.borrow().get(t).copied().unwrap_or(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_device_step(&self, l: usize, pass: u64, p: &mut Vec<i64>, b_list: &mut Vec<Vec<i64>>, st_layer: &mut LayerState, sites: &mut Sites, snapping: bool) -> Option<Vec<i64>> {
         let b = self.backend()?;
         let cfg = &self.cfg;
         let armed = self.fault.borrow().is_some()
@@ -2845,6 +2861,7 @@ impl Model {
         let _s = crate::timing::span("layer.device");
         let (p_out, mid, s) = b.layer_device(LayerDeviceArgs {
             layer: l,
+            pass,
             block_start,
             p,
             b_list,
@@ -3056,7 +3073,7 @@ impl Model {
         snap: Option<&'a mut (dyn FnMut(usize, usize, &LayerState) + 'b)>,
     ) {
         let _layer = crate::timing::span("layer");
-        if self.layer_device_step(l, p, b_list, st_layer, sites, snap.is_some()).is_some() {
+        if self.layer_device_step(l, self.pass_of(t), p, b_list, st_layer, sites, snap.is_some()).is_some() {
             return;
         }
         let p_new = self.layer_attn_half(l, t, p, b_list, st_layer, sites, snap);
@@ -3225,7 +3242,7 @@ impl Model {
 
     /// The FFN half of a MoE layer on the backend, when it takes it (never with a fault armed or anything
     /// captured: the device computes no intermediate the host could record). `None` runs the host path.
-    fn ffn_device_step(&self, l: usize, p_new: &[i64], b_list: &[Vec<i64>], sites: &mut Sites) -> Option<Vec<i64>> {
+    fn ffn_device_step(&self, l: usize, pass: u64, p_new: &[i64], b_list: &[Vec<i64>], sites: &mut Sites) -> Option<Vec<i64>> {
         let b = self.backend()?;
         let cfg = &self.cfg;
         let armed = self.fault.borrow().is_some()
@@ -3249,6 +3266,7 @@ impl Model {
         let _s = crate::timing::span("layer.ffn_device");
         let (p_out, _mid, s) = b.layer_device(LayerDeviceArgs {
             layer: l,
+            pass,
             block_start: false,
             p: p_new,
             b_list,
@@ -3316,7 +3334,7 @@ impl Model {
     /// dense MLP at a dense layer), the residual add. Returns the layer's output `p_out` (boundary B5). It reads ONLY
     /// `p_new`, the snapshots `b_list` (at a block start they hold the layer's own input) and its FFN weights: no state.
     pub fn layer_ffn_half(&self, l: usize, t: usize, mut p_new: Vec<i64>, b_list: &[Vec<i64>], sites: &mut Sites) -> Vec<i64> {
-        if let Some(p_out) = self.ffn_device_step(l, &p_new, b_list, sites) {
+        if let Some(p_out) = self.ffn_device_step(l, self.pass_of(t), &p_new, b_list, sites) {
             return p_out;
         }
         let cfg = &self.cfg;
@@ -3406,6 +3424,21 @@ impl Model {
     ) -> Vec<Vec<i64>> {
         let cfg = &self.cfg;
         let n = tokens.len();
+        // One fresh pass id a token, cleared when this call ends (and when it unwinds): a direct `step_layer_chunk`
+        // outside it sees none.
+        struct Passes<'a>(&'a std::cell::RefCell<Vec<u64>>);
+        impl Drop for Passes<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().clear();
+            }
+        }
+        *self.passes.borrow_mut() = (0..n)
+            .map(|_| {
+                self.pass_seq.set(self.pass_seq.get() + 1);
+                self.pass_seq.get()
+            })
+            .collect();
+        let _passes = Passes(&self.passes);
         let mut ps: Vec<Vec<i64>> = self.embed_chunk(tokens, sites);
         let mut b_lists: Vec<Vec<Vec<i64>>> = vec![Vec::new(); n];
         if let Some(s) = sink.as_deref_mut() {
@@ -3477,7 +3510,7 @@ impl Model {
         for t in 0..n {
             // `layer_body`'s two halves, with the sink between them (the same calls, the same `layer` span).
             let _layer = crate::timing::span("layer");
-            if let Some(mid) = self.layer_device_step(l, &mut ps[t], &mut b_lists[t], st_layer, sites, snap.is_some()) {
+            if let Some(mid) = self.layer_device_step(l, self.pass_of(t), &mut ps[t], &mut b_lists[t], st_layer, sites, snap.is_some()) {
                 if let Some(s) = sink.as_deref_mut() {
                     s(TraceAt::Mid(l), t, &mid);
                 }

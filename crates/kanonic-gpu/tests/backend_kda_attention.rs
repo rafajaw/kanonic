@@ -704,3 +704,55 @@ fn an_underived_row_outside_the_mirror_record_is_refused() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu.step(&mut s, toks[2], &mut si)));
     assert!(r.is_err(), "an underived row outside the mirror record is refused, not derived");
 }
+
+/// The residual stream on the device within a token pass: every token equal to the CPU (`run_pair`:
+/// logits, Sites, state), with rows of the whole-layer step kept on the device. A snapshot once there is not written
+/// again, and a whole layer after a whole layer takes its input where the previous one left it. Every layer step still
+/// accounts for its nb + 1 rows: written plus kept.
+#[test]
+fn the_residual_stream_stays_on_the_device_within_a_pass() {
+    let backend = GpuBackend::new(HostDevice::default()).with_layer_step(true);
+    let stats = backend.stats();
+    let cpu = load_model_rooted();
+    let mut dev = load_model_rooted();
+    dev.set_backend(Box::new(backend));
+    let toks = tokens_rooted();
+    let (mut s1, mut s2): (State, State) = (cpu.new_state(), dev.new_state());
+    let (mut si1, mut si2) = (Sites::new(), Sites::new());
+    for (i, &t) in toks[..N].iter().enumerate() {
+        assert_eq!(cpu.step(&mut s1, t, &mut si1), dev.step(&mut s2, t, &mut si2), "token {i}: the logits differ");
+    }
+    dev.sync_state(&mut s2);
+    assert_eq!(s1.serialize(), s2.serialize(), "the final state differs");
+    assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
+    let (kept, written) = (stats.residual_rows_kept.get(), stats.residual_rows_written.get());
+    assert!(stats.layer_calls.get() > 1, "the premise: whole-layer steps ran");
+    assert!(kept > 0, "rows kept on the device within a pass (written {written})");
+    eprintln!("residual rows: {kept} kept on the device, {written} written");
+}
+
+/// The same with a snapshot the HOST pushes: AttnRes blocks of 3 in both models, so the MLA layer 3 starts a block and
+/// its attention half (on the host side of the machine) pushes the snapshot. The FFN half that follows must write that
+/// row: the device does not hold it. Every token equal to the CPU.
+#[test]
+fn the_residual_stream_takes_a_snapshot_the_host_pushed() {
+    let set_blocks = |m: &mut Model| m.cfg.attn_res_block_size = 3;
+    let mut cpu = load_model_rooted();
+    set_blocks(&mut cpu);
+    assert_eq!(cpu.cfg.layer_kind(3), kanonic_load::config::LayerKind::Mla, "the premise: layer 3 is an MLA layer");
+    let backend = GpuBackend::new(HostDevice::default()).with_layer_step(true);
+    let stats = backend.stats();
+    let mut dev = load_model_rooted();
+    set_blocks(&mut dev);
+    dev.set_backend(Box::new(backend));
+    let toks = tokens_rooted();
+    let (mut s1, mut s2): (State, State) = (cpu.new_state(), dev.new_state());
+    let (mut si1, mut si2) = (Sites::new(), Sites::new());
+    for (i, &t) in toks[..N].iter().enumerate() {
+        assert_eq!(cpu.step(&mut s1, t, &mut si1), dev.step(&mut s2, t, &mut si2), "token {i}: the logits differ");
+    }
+    dev.sync_state(&mut s2);
+    assert_eq!(s1.serialize(), s2.serialize(), "the final state differs");
+    assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
+    assert!(stats.residual_rows_kept.get() > 0 && stats.ffn_calls.get() > 0, "the premise: rows kept, and the MLA layers' FFN halves on the device");
+}

@@ -734,6 +734,19 @@ fn decode_store(rd: &[u8], at: usize, host: Option<Sites>) -> (i32, Sites) {
 
 /// What an MLA front leaves on the device for its back ([`GpuBackend::mla_front`]): the layer, q and its base, the
 /// indexer's q and weights (a DSA layer: heads, head dim), the gate's g and its base, the shapes.
+/// What the whole-layer step's residual rows hold: the pass they belong to (0: none), how many of its
+/// leading rows are that pass's snapshots as the machine holds them, the last layer a WHOLE step ran for it, where that
+/// step left its output, and the rows' buffer and width (a reallocated buffer or another width holds nothing).
+#[derive(Clone, Copy, Default)]
+struct ResidualRec {
+    pass: u64,
+    rows: usize,
+    last_whole: Option<usize>,
+    out: Buf,
+    buf: Buf,
+    hid: usize,
+}
+
 struct MlaPend {
     layer: usize,
     q: Buf,
@@ -2463,6 +2476,10 @@ pub struct GpuStats {
     pub mla_score_reads: Cell<u64>,
     /// The state tree's leaves hashed on the device (K24).
     pub leaf_hashes: Cell<u64>,
+    /// The whole-layer step's residual rows: written from the host, and kept on the device (the pass's
+    /// snapshots it already held, and a whole layer's input taken from the previous layer's output there).
+    pub residual_rows_written: Cell<u64>,
+    pub residual_rows_kept: Cell<u64>,
     /// DSA score sets on the device (K19), and the keys uploaded to their mirrors.
     pub dsa_calls: Cell<u64>,
     pub dsa_rows: Cell<u64>,
@@ -2713,6 +2730,9 @@ pub struct GpuBackend<D: Device> {
     /// left for its back.
     mla_h: RefCell<[Scratch; 3]>,
     mla_pend: RefCell<Option<MlaPend>>,
+    /// The whole-layer step's residual rows, kept for a token pass, and what they hold.
+    lres: RefCell<Scratch>,
+    lres_rec: Cell<ResidualRec>,
     mla_tag: Cell<u64>,
     /// Each DSA layer's key mirror (tag, rows held, capacity in rows, the keys) and its scratch (q, w,
     /// the scores, the error word). Tags come from `mla_tag` (unique across both mirrors).
@@ -2953,6 +2973,8 @@ impl<D: Device> GpuBackend<D> {
             mla_a: RefCell::new(std::array::from_fn(|_| Scratch::default())),
             mla_h: RefCell::new(std::array::from_fn(|_| Scratch::default())),
             mla_pend: RefCell::new(None),
+            lres: RefCell::new(Scratch::default()),
+            lres_rec: Cell::new(ResidualRec::default()),
             mla_tag: Cell::new(0),
             dsa: RefCell::new(HashMap::new()),
             dsa_s: RefCell::new(std::array::from_fn(|_| Scratch::default())),
@@ -4685,6 +4707,8 @@ impl<D: Device> GpuBackend<D> {
         release_scratch(dev, &mut self.mla_a.borrow_mut()[..]);
         release_scratch(dev, &mut self.mla_h.borrow_mut()[..]);
         *self.mla_pend.borrow_mut() = None;
+        release_scratch(dev, std::slice::from_mut(&mut *self.lres.borrow_mut()));
+        self.lres_rec.set(ResidualRec::default());
         release_scratch(dev, &mut self.dsa_s.borrow_mut()[..]);
         self.retired.set(false);
     }
@@ -5327,6 +5351,21 @@ impl<D: Device> GpuBackend<D> {
         group.take(); // the map owns the buffer
         ms.idx_mirror = kanonic_machine::state::MlaMirror { tag, rows: n };
         Some((keys, capacity))
+    }
+
+    /// The whole-layer step's residual rows for `pass`: the buffer (room for at least 32 rows, so a pass
+    /// keeps one buffer), how many leading snapshots it already holds for this pass (at most `nb`), and whether `p` is the
+    /// previous layer's output where that step left it (`out`): a whole layer directly after a whole layer of the same
+    /// pass. Anything else (no pass, another pass, a new buffer, another width) holds nothing.
+    fn get_residual_rows(&self, pass: u64, layer: usize, nb: usize, hid: usize, whole: bool, out: Buf) -> (Buf, usize, bool) {
+        let rec = self.lres_rec.get();
+        let buf = self.lres.borrow_mut().get(&self.dev, &self.retired, 8 * hid * (nb + 2).max(32));
+        let same = pass != 0 && rec.pass == pass && rec.buf == buf && rec.hid == hid;
+        if !same {
+            return (buf, 0, false);
+        }
+        let p_dev = whole && layer > 0 && rec.last_whole == Some(layer - 1) && rec.out == out && rec.rows == nb;
+        (buf, rec.rows.min(nb), p_dev)
     }
 
     /// A product's per-row grids for an input on grid `e` (`e_rows[r] + e`, the store's grids), resident under its
@@ -6320,7 +6359,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         if !self.layer_step || self.nokatt || self.nokda || self.nonorm || self.nomid || self.noshared {
             return None;
         }
-        let LayerDeviceArgs { layer, block_start, p, b_list, state, tensor: t, expert, bias_q115, exp_a, branch_a, q_scale, num_experts, top_k, renormalize, latent_norm, luts } = a;
+        let LayerDeviceArgs { layer, pass, block_start, p, b_list, state, tensor: t, expert, bias_q115, exp_a, branch_a, q_scale, num_experts, top_k, renormalize, latent_norm, luts } = a;
         // `state` None runs the FFN half alone (steps 5-8), from the post-attention residual `p`; the snapshots
         // are as the FFN half reads them, so the post-attention mix runs over b_list and p.
         let whole = state.is_some();
@@ -6371,11 +6410,15 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         // The write/read block: the entries (nb + 2 rows: the snapshots, p, a spare row), RMS_OUT_GRID, then, zeroed,
         // the observation words (one slot of 8 bytes each), then p_out.
         const NOBS: usize = LSTEP_NOBS;
-        let lay = packed(&[8 * hid * (nb + 2), 8, 8 * NOBS + 32 * gh + 8 * gl, 8 * hid]);
+        // The block: (no rows here: they are the pass's, below), RMS_OUT_GRID, the zeroed words, p_out.
+        let lay = packed(&[0, 8, 8 * NOBS + 32 * gh + 8 * gl, 8 * hid]);
         let mut s = self.lstep.borrow_mut();
         let blk = s[0].get(&self.dev, &self.retired, lay.end);
         let at = |k: usize| blk + lay.off[k] as Buf;
-        let row = |i: usize| at(0) + (8 * hid * i) as Buf;
+        // The residual rows (the snapshots, p, a spare) in the buffer kept for the pass: `keep` leading
+        // snapshots already there, and p the previous whole layer's output (`p_dev`), copied on the device.
+        let (rows0, keep, p_dev) = self.get_residual_rows(pass, layer, nb, hid, whole, at(3));
+        let row = |i: usize| rows0 + (8 * hid * i) as Buf;
         let og_scalar = at(1);
         let ob = |k: usize| at(2) + (8 * k) as Buf;
         // The observation slots: [0..2) mix 1, [2..10) norm 1, [10] norm 1 err, [11..13) mix 2, [13..21) norm 2, [21] norm 2 err,
@@ -6406,10 +6449,21 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         let parts = K2mParts { found: part, gmin: part + (4 * gh) as Buf, lo: part + (8 * gh) as Buf, hi: part + (16 * gh) as Buf };
         {
             let _t = span("gpu.write");
-            let mut w = vec![0u8; lay.off[3]];
-            for (i, v) in b_list.iter().chain(std::iter::once(&p.to_vec())).enumerate() {
-                w[8 * hid * i..8 * hid * (i + 1)].copy_from_slice(bytes_of(v));
+            if p_dev {
+                self.dev.copy(row(nb), at(3), 8 * hid);
             }
+            // The rows the device does not hold yet, contiguous: the new snapshots, then p unless it is already there.
+            let upto = if p_dev { nb } else { nb + 1 };
+            if keep < upto {
+                let mut rw: Vec<u8> = Vec::with_capacity(8 * hid * (upto - keep));
+                for v in b_list[keep..].iter().map(|v| v.as_slice()).chain(std::iter::once(p)).take(upto - keep) {
+                    rw.extend_from_slice(bytes_of(v));
+                }
+                self.tx_write(row(keep), &rw);
+            }
+            self.stats.residual_rows_written.set(self.stats.residual_rows_written.get() + (upto - keep.min(upto)) as u64);
+            self.stats.residual_rows_kept.set(self.stats.residual_rows_kept.get() + (keep + usize::from(p_dev)) as u64);
+            let mut w = vec![0u8; lay.off[3]];
             w[lay.off[1]..lay.off[1] + 4].copy_from_slice(&RMS_OUT_GRID.to_le_bytes());
             self.tx_write(blk, &w);
         }
@@ -6428,7 +6482,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             if let Some(state) = state {
             // 1. The pre-attention mix (skipped without snapshots: x is p itself).
             let xin = if nb > 0 {
-                keep(self.dev.k11m(at(0), nb + 1, hid, w_mix1_b.expect("a mix weight"), w_mix1.as_ref().map_or(0, |w| w.e_rows[0]), tables4[3], gh, mpart, mwords, x, ob(0), ob(65), luts));
+                keep(self.dev.k11m(rows0, nb + 1, hid, w_mix1_b.expect("a mix weight"), w_mix1.as_ref().map_or(0, |w| w.e_rows[0]), tables4[3], gh, mpart, mwords, x, ob(0), ob(65), luts));
                 x
             } else {
                 row(nb)
@@ -6443,7 +6497,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             keep(self.dev.k12(row(nb), mid_row, av, abase, hid, block_start, gh as u32, k12a, ob(67)));
             }
             // 5. The post-attention mix over the snapshots (and p at a block start) and mid, then its norm.
-            keep(self.dev.k11m(at(0), n_post, hid, w_mix2_b, w_mix2.e_rows[0], tables4[3], gh, mpart, mwords, x2, ob(11), ob(66), luts));
+            keep(self.dev.k11m(rows0, n_post, hid, w_mix2_b, w_mix2.e_rows[0], tables4[3], gh, mpart, mwords, x2, ob(11), ob(66), luts));
             keep(self.dev.knm(x2, None, kanonic_machine::state::P_GRID, hid, w_post_b, w_post.e_rows[0], unit_b, gsc, gh, nsc, npart, npart2, x2n, ob(13), ob(21), "", "rms_out_hidden"));
             // 6. The router, and the latent with its MXFP8.
             self.dev.k1(gate_q, x2n, num_experts, hid, gd);
@@ -6534,6 +6588,10 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         } else {
             self.stats.ffn_calls.set(self.stats.ffn_calls.get() + 1);
         }
+        // What the rows hold now: the snapshots, and at a whole step's block start its input p, which the machine pushes
+        // as the next snapshot (no kernel writes p's row there; elsewhere the first residual add writes mid over it).
+        let rows_after = if whole && block_start { nb + 1 } else { nb };
+        self.lres_rec.set(ResidualRec { pass, rows: rows_after, last_whole: whole.then_some(layer), out: at(3), buf: rows0, hid });
         Some((p_out, mid, sites))
     }
 
