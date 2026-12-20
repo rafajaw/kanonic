@@ -54,6 +54,7 @@ struct Run {
     dp4a_products: u64,
     k3pdam_calls: u64,
     k3pdam_items: u64,
+    k3pdas_calls: u64,
     bf16_groups: u64,
     bf16_stored: u64,
 }
@@ -70,6 +71,14 @@ fn run(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>) -> Run 
 /// the chunk switched on or off, and the DSA top-k overridden on both models when `topk` is given.
 #[allow(clippy::too_many_arguments)]
 fn run_budget(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, budget: Option<usize>, chunk_on: bool, topk: Option<usize>) -> Run {
+    run_opts(sizes, n, big, fault, budget, chunk_on, topk, false)
+}
+
+/// [`run_budget`], with every routed expert of every layer made resident before the first token when `preload` (the
+/// layer step then routes its experts on the device: K3PDAS).
+#[allow(clippy::too_many_arguments)]
+fn run_opts(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, budget: Option<usize>, chunk_on: bool, topk: Option<usize>,
+            preload: bool) -> Run {
     let load = || if topk.is_some() { load_model_dsa_rooted(topk) } else { load_model_rooted() };
     let cpu = load();
     let mut dev = load();
@@ -79,6 +88,10 @@ fn run_budget(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, 
     }
     let stats = backend.stats();
     dev.set_backend(Box::new(backend));
+    if preload {
+        let tensors: usize = (0..dev.cfg.num_hidden_layers).map(|l| dev.preload_experts(l)).sum();
+        assert!(tensors > 0, "the premise: the fixture has routed experts to preload");
+    }
     if let Some(f) = &fault {
         *cpu.fault.borrow_mut() = Some(f.clone());
         *dev.fault.borrow_mut() = Some(f.clone());
@@ -148,6 +161,7 @@ fn run_budget(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, 
         dp4a_products: stats.dp4a_products.get(),
         k3pdam_calls: stats.k3pdam_calls.get(),
         k3pdam_items: stats.k3pdam_items.get(),
+        k3pdas_calls: stats.k3pdas_calls.get(),
         bf16_groups: stats.bf16_groups.get(),
         bf16_stored: stats.bf16_stored.get(),
     }
@@ -285,6 +299,18 @@ fn a_chunk_under_an_expert_budget_equals_the_cpu() {
     assert!(r.expert_evictions > 0, "the premise: the budget evicts ({} bytes touched)", unbound.expert_bytes_peak);
     // Any budget, the huge one included, keeps each token's own chain (the grouped chain runs with none: the test above).
     assert_eq!((unbound.grouped_pairs, r.grouped_pairs), (0, 0), "under a budget each token's own chain runs");
+}
+
+/// **The router's ids used on the device (K3PDAS).** With every routed expert of every layer resident (preloaded, no
+/// budget), the one-token step takes the experts from the ids where the router left them, with no mid-layer read and no
+/// table built by the host. Still equal to the CPU token by token: the logits, the trace, the Sites and the state. No
+/// expert batch goes through the named path.
+#[test]
+fn a_step_routed_on_the_device_equals_the_cpu() {
+    let r = run_opts(&[1], 9, false, None, None, false, None, true);
+    assert!(r.layer_calls > 0, "the premise: the one-token whole-layer step ran");
+    assert!(r.k3pdas_calls > 0, "the experts were routed on the device");
+    assert_eq!(r.k3pdam_calls, 0, "no expert batch went through the named path");
 }
 
 /// The card's A/B switch: with the chunk turned off every token takes the one-token step, still equal to the

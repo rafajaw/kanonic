@@ -16,7 +16,7 @@ For contributors, human or AI. The README says what this is; `docs/` has the det
   - the client's tokenizer, `kanonic-tokenizer`;
   - the GPU engine, `kanonic-gpu`, with its standalone card checker `kanonic-gpu-check`. Its C checks are opt-in and
     need a C compiler: `cargo test --release -p kanonic-gpu --test exact -- --ignored`. That builds the CUDA shim in
-    host mode and links it into seven of the twelve checks; `K3Q_SHIM_HOST=1` also RUNS those seven through it
+    host mode and links it into seven of the thirteen checks; `K3Q_SHIM_HOST=1` also RUNS those seven through it
     (minutes more). The tree holds the nine test vector sets a card is qualified on under `k3q/gpu-test-vectors/`;
     the engine's tests write the same files under `out/`, never into that folder: a changed set is a commit of the file
     with its digest in `kanonic_gpu::qualify::MANIFEST`.

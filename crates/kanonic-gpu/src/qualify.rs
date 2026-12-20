@@ -59,7 +59,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 45] = [
+pub const PINS: [(&str, &str, u64); 46] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -69,6 +69,7 @@ pub const PINS: [(&str, &str, u64); 45] = [
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
     ("exact", "K3PDA8", 2_432),
+    ("exact", "K3PDAS", 14_592),
     ("exact", "K3PDAM", 2_432),
     ("af1b", "K2B", 36),
     ("af1b", "K2MB", 144),
@@ -517,6 +518,28 @@ fn k3_record<D: Device>(r: &Run<D>, i: usize, v: &K3) -> Result<(u32, u64), Stri
     r.same("K3PDA8", i, "alignment words (against K3A)", &[r.get::<u32>(s8, 1)[0] as i128, r.get::<u64>(h8, 1)[0] as i128],
            &[r.get::<u32>(sk, 1)[0] as i128, r.get::<u64>(hk, 1)[0] as i128])?;
     r.compared("K3PDA8", v.rows as u64);
+    // K3PDAS: the record as every matrix of a one-expert table, picked by the router's id 0 on the device, in both
+    // forms (packed: K3PDA's; doubled codes: K3A's) and both batches. Every dot and grid is the record's.
+    let (lpl, sel) = (r.zeros(3 * v.cols), r.up(&[0i32]));
+    r.dev.planes(ah, v.cols, 1, lpl);
+    for form_packed in [true, false] {
+        let codes = if form_packed { r.up(&packed) } else { r.up(&v.codes) };
+        let tw: Vec<u64> = (0..3).flat_map(|_| [codes, ws, u64::from(form_packed)]).collect();
+        let table = r.up(&tw);
+        for which in [0usize, 1] {
+            let (d0, e0, d1, e1) = (r.zeros(8 * v.rows), r.zeros(4 * v.rows), r.zeros(8 * v.rows), r.zeros(4 * v.rows));
+            let (sp, h, er) = (r.zeros(8), r.zeros(8), r.zeros(8));
+            r.dev.k3pda_sel(table, sel, 1, 1, which, v.rows, v.cols, lpl, ah, xs, [d0, d1], [e0, e1], sp, h, er);
+            r.dev.sync();
+            let outs: &[(Buf, Buf)] = if which == 0 { &[(d0, e0), (d1, e1)] } else { &[(d0, e0)] };
+            for &(d, e) in outs {
+                r.same("K3PDAS", i, "dot", &r.get::<i64>(d, v.rows), &v.dots)?;
+                r.same("K3PDAS", i, "accumulator grid", &r.get::<i32>(e, v.rows), &v.e_acc)?;
+                r.compared("K3PDAS", v.rows as u64);
+            }
+            r.same("K3PDAS", i, "error flag", &r.get::<i32>(er, 1), &[0])?;
+        }
+    }
     Ok(words.expect("two kernels ran"))
 }
 

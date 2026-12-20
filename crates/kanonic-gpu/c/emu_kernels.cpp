@@ -232,6 +232,23 @@ extern "C" int64_t emu_mxfp4_row_align(const int8_t *codes, const int16_t *w_se,
     return out;
 }
 
+// K3PDAS: one batch from the router's ids and a table of host pointers (check_k3pdas.c), at the emulator's block size.
+extern "C" void emu_k3pda_sel(const uint64_t *table, const int32_t *sel, int k, int n_experts, int which, int rows, int cols,
+                              const uint32_t *planes, const int32_t *ahat, const int16_t *xse, int64_t *d0, int32_t *e0,
+                              int64_t *d1, int32_t *e1, uint32_t *spread, uint64_t *hits, int *errs) {
+    unsigned per = emu_threads() / K3Q_WARP;
+    unsigned items = which ? (unsigned)k : 2u * (unsigned)k, bpi = ((unsigned)rows + per - 1) / per;
+    unsigned sp = *spread;
+    unsigned long long h = *hits;
+    *errs = 0;
+    emu_launch(items * bpi, [&] {
+        k3q_k3pda_sel((const unsigned long long *)table, sel, k, n_experts, which, rows, cols, planes, ahat, xse, (long long *)d0, e0,
+                      (long long *)d1, e1, &sp, &h, errs);
+    });
+    *spread = sp;
+    *hits = h;
+}
+
 // k3q_planes alone (check_k3dp8.c reads the groups' marks).
 extern "C" void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
     emu_launch(2, [&] { k3q_planes(ahat, n, vecs, planes); });

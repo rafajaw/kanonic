@@ -153,3 +153,26 @@ fn a_one_shot_write_failure_in_an_upload_leaves_no_live_bytes() {
     assert_eq!(mem.live.get(), 0, "the retry and the second release leave nothing");
     assert!(calls.get() > 2, "the premise: the calls were counted");
 }
+
+/// **The routed experts' table is freed with the rest** (the layer step's K3PDAS route): with every routed expert of
+/// every layer preloaded, the run routes on the device (its table built, one a MoE layer) and is the machine's; after a
+/// release the device holds nothing, the tables included.
+#[test]
+fn a_release_frees_the_routed_experts_tables() {
+    let toks = tokens_rooted();
+    let toks = &toks[..N];
+    let want = run(&load_model_rooted(), toks);
+    let dev = HostDevice::default();
+    let mem = dev.memory();
+    let backend = GpuBackend::new(dev).with_layer_step(true);
+    let stats = backend.stats();
+    let mut model = load_model_rooted();
+    model.set_backend(Box::new(backend));
+    let preloaded: usize = (0..model.cfg.num_hidden_layers).map(|l| model.preload_experts(l)).sum();
+    assert!(preloaded > 0, "the premise: the fixture has routed experts to preload");
+    assert_eq!(run(&model, toks), want, "the routed run is the machine's run");
+    assert!(stats.k3pdas_calls.get() > 0, "the premise: the run routed its experts on the device");
+    let held = mem.live.get();
+    model.release_backend();
+    assert_eq!(mem.live.get(), 0, "after a release the device holds nothing, the expert tables included (it held {held} bytes)");
+}

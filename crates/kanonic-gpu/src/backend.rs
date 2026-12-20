@@ -205,6 +205,44 @@ pub trait Device {
     }
     /// Wait for every launched kernel (the host device's kernels are done when they return).
     fn sync(&self) {}
+    /// K3PDAS: one batch of an expert chain's products with its items taken from the router's selection ON THE DEVICE
+    /// (`sel`, `k` slots) and `table`, the layer's resident experts: for each of `n_experts` and each of w1, w3, w2, at
+    /// 3·(3e + m), the codes' buffer, the scale exponents' buffer and the form (nonzero: packed, K3PDA on the
+    /// activation's planes; zero: doubled codes, K3A on its values), u64 each.
+    /// - `which` 0: w1 and w3 of every slot over the latent (`planes`, `ahat`, `xse`), into `dots[0]` / `eacc[0]` (w1)
+    ///   and `dots[1]` / `eacc[1]` (w3) at slot·rows.
+    /// - `which` 1: w2 of every slot over its own activation (planes at slot·3·(cols/4) words, values at slot·cols,
+    ///   scales at slot·(cols/32)), into `dots[0]` / `eacc[0]`.
+    /// An id out of range sets `errs` (an i32 flag) and its products are not run. This default reads `sel` and the table
+    /// back and runs K3PDA or K3A item by item (the host device's bookkeeping).
+    #[allow(clippy::too_many_arguments)]
+    fn k3pda_sel(&self, table: Buf, sel: Buf, k: usize, n_experts: usize, which: usize, rows: usize, cols: usize, planes: Buf,
+                 ahat: Buf, xse: Buf, dots: [Buf; 2], eacc: [Buf; 2], spread: Buf, hits: Buf, errs: Buf) {
+        let s: Vec<i32> = vec_of(&self.read(sel, 4 * k));
+        let t: Vec<u64> = vec_of(&self.read(table, 8 * 3 * 3 * n_experts));
+        for (slot, &e) in s.iter().enumerate() {
+            if e < 0 || e as usize >= n_experts {
+                self.write(errs, &1i32.to_le_bytes());
+                continue;
+            }
+            let mats: &[usize] = if which == 0 { &[0, 1] } else { &[2] };
+            for &m in mats {
+                let te = 3 * (3 * e as usize + m);
+                let (pl, ah, xs) = if which == 0 {
+                    (planes, ahat, xse)
+                } else {
+                    (planes + (4 * 3 * (cols / 4) * slot) as Buf, ahat + (4 * cols * slot) as Buf, xse + (2 * (cols / 32) * slot) as Buf)
+                };
+                let o = usize::from(m == 1);
+                let (d, ea) = (dots[o] + (8 * slot * rows) as Buf, eacc[o] + (4 * slot * rows) as Buf);
+                if t[te + 2] != 0 {
+                    self.k3pda(t[te], t[te + 1], pl, xs, rows, cols, d, ea, spread, hits);
+                } else {
+                    self.k3a(t[te], t[te + 1], ah, xs, rows, cols, d, ea, spread, hits);
+                }
+            }
+        }
+    }
     /// The per-kernel device timer, when the device has one and it is on (`--kernel-times 1`).
     fn ktimer(&self) -> Option<Rc<crate::cuda::KTimer>> {
         None
@@ -647,6 +685,27 @@ pub(crate) struct ExpPending {
     host_sites2: Option<Sites>,
 }
 
+/// A layer's routed experts resident on the device in one table (`GpuBackend::get_expert_table`): for each of
+/// `n_experts` and each of w1, w3, w2, the codes' buffer, the scale exponents' buffer and the form (1 packed, 0 doubled
+/// codes), u64 each at 3·(3e + m); w1 and w3 are `n` rows of `cols`, w2 `n2` rows of `n`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpertTable {
+    table: Buf,
+    n_experts: usize,
+    n: usize,
+    cols: usize,
+    n2: usize,
+}
+
+/// An expert chain routed on the device: the layer's table, the router's `k` ids where it left them (`sel`), and the
+/// flag an id out of range sets (`errs`, the router's error word).
+pub(crate) struct ExpertRoute {
+    t: ExpertTable,
+    sel: Buf,
+    k: usize,
+    errs: Buf,
+}
+
 /// The normed input of a whole KDA attention: the host's, or one already on the device (values, base).
 pub(crate) enum KattInput<'a> {
     Host(&'a Af1),
@@ -906,6 +965,8 @@ pub struct CudaDevice {
     k3pda: *mut c_void,
     /// K3PDAM, and its table's device buffer and capacity (grown, never shrunk; freed with the context).
     k3pdam: *mut c_void,
+    /// K3PDAS: K3PDAM over the items the router's selection names on the device.
+    k3pdas: *mut c_void,
     k3pdam_table: std::cell::RefCell<(Buf, usize)>,
     k18: *mut c_void,
     k19: *mut c_void,
@@ -970,6 +1031,7 @@ impl CudaDevice {
         let k11mb = [cu.function(m, "k3q_k11mb_parts")?, cu.function(m, "k3q_k11mb_score")?, cu.function(m, "k3q_k11mb_out")?];
         let (kpl, k3pda) = (cu.function(m, "k3q_planes")?, cu.function(m, "k3q_k3pda_mxfp4")?);
         let k3pdam = cu.function(m, "k3q_k3pda_many")?;
+        let k3pdas = cu.function(m, "k3q_k3pda_sel")?;
         let k18 = cu.function(m, "k3q_k18_mla_core")?;
         let k19 = cu.function(m, "k3q_k19_dsa_scores")?;
         let k5 = cu.function(m, "k3q_k5_moe_middle")?;
@@ -997,7 +1059,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1123,6 +1185,22 @@ impl Device for CudaDevice {
         self.write(t.0, &table);
         let (mut tb, mut n, mut sp, mut h) = (t.0, items.len() as i32, spread, hits);
         ok(self.cu.launch(self.k3pdam, blocks, THREADS, &mut [arg(&mut tb), arg(&mut n), arg(&mut sp), arg(&mut h)]));
+    }
+    fn k3pda_sel(&self, table: Buf, sel: Buf, k: usize, n_experts: usize, which: usize, rows: usize, cols: usize, planes: Buf,
+                 ahat: Buf, xse: Buf, dots: [Buf; 2], eacc: [Buf; 2], spread: Buf, hits: Buf, errs: Buf) {
+        assert!(cols <= 32 * 256, "GPU backend: K3PDAS stages at most 256 blocks a row");
+        let items = if which == 0 { 2 * k } else { k };
+        let blocks = (items * rows.div_ceil(THREADS as usize / 32)) as u32;
+        if blocks == 0 {
+            return;
+        }
+        let (mut tb, mut sb, mut ki, mut ne, mut wh, mut ri, mut ci) = (table, sel, k as i32, n_experts as i32, which as i32, rows as i32, cols as i32);
+        let (mut pl, mut ah, mut xs, mut d0, mut e0, mut d1, mut e1, mut sp, mut h, mut er) =
+            (planes, ahat, xse, dots[0], eacc[0], dots[1], eacc[1], spread, hits, errs);
+        ok(self.cu.launch(self.k3pdas, blocks, THREADS, &mut [
+            arg(&mut tb), arg(&mut sb), arg(&mut ki), arg(&mut ne), arg(&mut wh), arg(&mut ri), arg(&mut ci), arg(&mut pl), arg(&mut ah),
+            arg(&mut xs), arg(&mut d0), arg(&mut e0), arg(&mut d1), arg(&mut e1), arg(&mut sp), arg(&mut h), arg(&mut er),
+        ]));
     }
     fn sync(&self) {
         ok(self.cu.sync())
@@ -2104,6 +2182,8 @@ pub struct GpuStats {
     /// K3PDAM calls (one a batch of dp4a products) and the products they carried.
     pub k3pdam_calls: Cell<u64>,
     pub k3pdam_items: Cell<u64>,
+    /// Expert batches launched from the router's ids on the device (K3PDAS: no mid-layer read).
+    pub k3pdas_calls: Cell<u64>,
     /// BF16 products grouped by their activation, one round trip a group.
     pub bf16_groups: Cell<u64>,
     /// BF16 products AF1-stored on the device where they were computed.
@@ -2277,6 +2357,10 @@ pub struct GpuBackend<D: Device> {
     /// LRU stamp and size, and the current launch's epoch (entries stamped with it are pinned).
     expert_budget: Option<usize>,
     expert_lru: RefCell<HashMap<String, (u64, usize)>>,
+    /// Each MoE layer's expert table (by its `block_sparse_moe.` prefix): `Some` once every routed expert of the layer
+    /// is resident, with the count of uploaded tensors when it was last looked at (a `None` is looked at again only
+    /// after more tensors were uploaded).
+    expert_tables: RefCell<HashMap<String, (Option<ExpertTable>, u64)>>,
     epoch: Cell<u64>,
     /// The FP64 route (cuBLAS), when `--gpu-fp64 1` (`GpuOptions::fp64`) and the device has it; and its one-time self-test verdict.
     fp64: Option<crate::cublas::Cublas>,
@@ -2541,6 +2625,7 @@ impl<D: Device> GpuBackend<D> {
             nodsa,
             expert_budget,
             expert_lru: RefCell::new(HashMap::new()),
+            expert_tables: RefCell::new(HashMap::new()),
             epoch: Cell::new(0),
             tables: RefCell::new(None),
             mid: RefCell::new(Default::default()),
@@ -3533,7 +3618,7 @@ impl<D: Device> GpuBackend<D> {
                     let i2: Vec<&str> = n2.iter().map(|x| x.as_str()).collect();
                     let lat_in = LatentInput::Device(lat_a + (4 * lat * k) as Buf, lat_se + (2 * (lat / 32) * k) as Buf);
                     let ep = self
-                        .experts_launch(&i13, &i2, lat_in, luts, expert, Some((eblk + (eol * k) as Buf, eol)))
+                        .experts_launch(&i13, &i2, lat_in, luts, expert, Some((eblk + (eol * k) as Buf, eol)), None)
                         .expect("GPU backend: a token's experts were declined after the chunk's attention ran");
                     assert!(ep.n2 == lat && ep.rows2 == top_k * lat, "GPU backend: the experts' outputs ({} of {}) are not the chunk's latent ({lat})", ep.rows2, ep.n2);
                     let out = Self::experts_output(&ep);
@@ -3766,17 +3851,21 @@ impl<D: Device> GpuBackend<D> {
     /// the host's (written here) or already on the device (Â, scale exponents). The caller synchronizes, then
     /// [`Self::experts_finish`] reads. `None`: declined as a whole.
     fn experts_launch(&self, w13: &[(&str, &str)], w2: &[&str], lat: LatentInput<'_>, luts: &Luts, fetch: &dyn Fn(&str) -> Rc<Mxfp4Tensor>,
-                      blk_at: Option<(Buf, usize)>) -> Option<ExpPending> {
+                      blk_at: Option<(Buf, usize)>, route: Option<&ExpertRoute>) -> Option<ExpPending> {
         // Declined as a whole (the model then runs the batches): the A/B flag, an empty or mismatched selection, or a
-        // shape K3P or K5 does not take. By name; a name this backend does not hold is fetched once.
-        if self.nomid || w13.is_empty() || w13.len() != w2.len() {
+        // shape K3P or K5 does not take. By name; a name this backend does not hold is fetched once. With `route`, the
+        // selection is the router's on the device and every expert is resident (`get_expert_table`): no name at all.
+        if self.nomid || (route.is_none() && (w13.is_empty() || w13.len() != w2.len())) {
             return None;
         }
         self.epoch.set(self.epoch.get() + 1); // this launch's experts are pinned
         type R = (Buf, Buf, bool, usize, usize);
-        let res13: Vec<(R, R)> =
-            w13.iter().map(|(a, c)| (self.resident_mxfp4_named(a, fetch), self.resident_mxfp4_named(c, fetch))).collect();
-        let res2: Vec<R> = w2.iter().map(|w| self.resident_mxfp4_named(w, fetch)).collect();
+        let (res13, res2): (Vec<(R, R)>, Vec<R>) = if route.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (w13.iter().map(|(a, c)| (self.resident_mxfp4_named(a, fetch), self.resident_mxfp4_named(c, fetch))).collect(),
+             w2.iter().map(|w| self.resident_mxfp4_named(w, fetch)).collect())
+        };
         // Every tensor this launch resolved must still be resident, with the buffer it resolved to, before
         // any kernel reads it. A pinning hole would otherwise read freed device memory: on a GPU, SILENTLY.
         if self.expert_budget.is_some() {
@@ -3787,21 +3876,25 @@ impl<D: Device> GpuBackend<D> {
                 assert!(res.get(n).is_some_and(|r| r.weights == b), "GPU backend: `{n}` was evicted inside the launch that uses it");
             }
         }
-        let n = res13[0].0 .3;
-        let cols = res13[0].0 .4;
-        let shapes_ok = res13.iter().all(|(a, c)| Self::takes_shape(a.4) && Self::takes_shape(c.4) && a.3 == n && c.3 == n && a.4 == cols && c.4 == cols)
-            && res2.iter().all(|w| Self::takes_shape(w.4) && w.4 == n && w.3 == res2[0].3)
-            && n % 32 == 0;
-        if !shapes_ok {
-            return None;
-        }
+        let (n, cols, n2, e) = match route {
+            Some(rt) => (rt.t.n, rt.t.cols, rt.t.n2, rt.k),
+            None => {
+                let (n, cols) = (res13[0].0 .3, res13[0].0 .4);
+                let shapes_ok = res13.iter().all(|(a, c)| Self::takes_shape(a.4) && Self::takes_shape(c.4) && a.3 == n && c.3 == n && a.4 == cols && c.4 == cols)
+                    && res2.iter().all(|w| Self::takes_shape(w.4) && w.4 == n && w.3 == res2[0].3)
+                    && n % 32 == 0;
+                if !shapes_ok {
+                    return None;
+                }
+                (n, cols, res2[0].3, w13.len())
+            }
+        };
         if let LatentInput::Host(l8) = lat {
             assert_eq!(cols, l8.ahat.len(), "GPU backend: the latent's width is not the experts'");
         }
-        let e = w13.len();
         let nb = n / 32;
         let tables = self.tables(luts);
-        let rows2: usize = res2.iter().map(|w| w.3).sum();
+        let rows2 = e * n2;
         let mut m = self.mid.borrow_mut();
         let sizes = [8 * e * n, 4 * e * n, 8 * e * n, 4 * e * n, 4 * e * n, 4 * e * n, 2 * e * n, 2 * e * n, 8 * e * n,
                      4 * e * n, 4 * e * n, 2 * e * nb, 8 * rows2, 4 * rows2];
@@ -3809,7 +3902,6 @@ impl<D: Device> GpuBackend<D> {
         let (gd, gg, ud, ug) = (b[0], b[1], b[2], b[3]);
         // What crosses the bus in ONE buffer: the latent (written), K5's and K2B's observations (zeroed by
         // the same write), the w2 outputs' AF1 values (read back with the observations).
-        let n2 = res2[0].3;
         // Slot 10 the experts' alignment words (u32 spread, 4 bytes of padding, u64 clamp hits), zeroed with the
         // other observations; the outputs at 11.
         let lay = exp_lay(cols, e, rows2);
@@ -3859,46 +3951,56 @@ impl<D: Device> GpuBackend<D> {
         let (lpl, epl) = (m[16].get(&self.dev, &self.retired, 3 * cols), m[17].get(&self.dev, &self.retired, 3 * e * n));
         {
             let _t = span("gpu.kernel");
-            if res13.iter().any(|(a, c)| dp4a(a.2, cols) || dp4a(c.2, cols)) {
+            if route.is_some() || res13.iter().any(|(a, c)| dp4a(a.2, cols) || dp4a(c.2, cols)) {
                 self.dev.planes(lab, cols, 1, lpl);
             }
             // Batch 1: every expert's w1 and w3; the dp4a products in ONE K3PDAM launch.
-            let mut many = Vec::with_capacity(2 * res13.len());
-            for (k, ((c1, s1, p1, _, _), (c3, s3, p3, _, _))) in res13.iter().enumerate() {
-                let (o8, o4) = ((8 * k * n) as Buf, (4 * k * n) as Buf);
-                if dp4a(*p1, cols) {
-                    self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
-                    many.push(K3pdaItem { codes: *c1, w_se: *s1, planes: lpl, x_se: lxb, rows: n, cols, dots: gd + o8, e_acc: gg + o4 });
-                } else {
-                    self.dev.k3a(*c1, *s1, lab, lxb, n, cols, gd + o8, gg + o4, aspread, ahits);
+            if let Some(rt) = route {
+                self.dev.k3pda_sel(rt.t.table, rt.sel, e, rt.t.n_experts, 0, n, cols, lpl, lab, lxb, [gd, ud], [gg, ug], aspread, ahits, rt.errs);
+                self.stats.k3pdas_calls.set(self.stats.k3pdas_calls.get() + 1);
+            } else {
+                let mut many = Vec::with_capacity(2 * res13.len());
+                for (k, ((c1, s1, p1, _, _), (c3, s3, p3, _, _))) in res13.iter().enumerate() {
+                    let (o8, o4) = ((8 * k * n) as Buf, (4 * k * n) as Buf);
+                    if dp4a(*p1, cols) {
+                        self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
+                        many.push(K3pdaItem { codes: *c1, w_se: *s1, planes: lpl, x_se: lxb, rows: n, cols, dots: gd + o8, e_acc: gg + o4 });
+                    } else {
+                        self.dev.k3a(*c1, *s1, lab, lxb, n, cols, gd + o8, gg + o4, aspread, ahits);
+                    }
+                    if dp4a(*p3, cols) {
+                        self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
+                        many.push(K3pdaItem { codes: *c3, w_se: *s3, planes: lpl, x_se: lxb, rows: n, cols, dots: ud + o8, e_acc: ug + o4 });
+                    } else {
+                        self.dev.k3a(*c3, *s3, lab, lxb, n, cols, ud + o8, ug + o4, aspread, ahits);
+                    }
                 }
-                if dp4a(*p3, cols) {
-                    self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
-                    many.push(K3pdaItem { codes: *c3, w_se: *s3, planes: lpl, x_se: lxb, rows: n, cols, dots: ud + o8, e_acc: ug + o4 });
-                } else {
-                    self.dev.k3a(*c3, *s3, lab, lxb, n, cols, ud + o8, ug + o4, aspread, ahits);
-                }
+                self.launch_k3pda_many(&many, aspread, ahits);
             }
-            self.launch_k3pda_many(&many, aspread, ahits);
             host_sites = self.dev.moe_middle(gd, gg, ud, ug, n, e, luts, tables, &work, ahat, se);
-            if res2.iter().any(|w| dp4a(w.2, n)) {
+            if route.is_some() || res2.iter().any(|w| dp4a(w.2, n)) {
                 self.dev.planes(ahat, n, e, epl);
             }
             // Batch 2: every expert's w2; the dp4a products in ONE K3PDAM launch.
-            let mut r0 = 0usize;
-            let mut many = Vec::with_capacity(res2.len());
-            for (k, (cw, sw, pw, wrows, _)) in res2.iter().enumerate() {
-                let (a, x) = (ahat + (4 * k * n) as Buf, se + (2 * k * nb) as Buf);
-                if dp4a(*pw, n) {
-                    self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
-                    let pk = epl + (4 * 3 * (n / 4) * k) as Buf;
-                    many.push(K3pdaItem { codes: *cw, w_se: *sw, planes: pk, x_se: x, rows: *wrows, cols: n, dots: od + (8 * r0) as Buf, e_acc: og + (4 * r0) as Buf });
-                } else {
-                    self.dev.k3a(*cw, *sw, a, x, *wrows, n, od + (8 * r0) as Buf, og + (4 * r0) as Buf, aspread, ahits);
+            if let Some(rt) = route {
+                self.dev.k3pda_sel(rt.t.table, rt.sel, e, rt.t.n_experts, 1, n2, n, epl, ahat, se, [od, od], [og, og], aspread, ahits, rt.errs);
+                self.stats.k3pdas_calls.set(self.stats.k3pdas_calls.get() + 1);
+            } else {
+                let mut r0 = 0usize;
+                let mut many = Vec::with_capacity(res2.len());
+                for (k, (cw, sw, pw, wrows, _)) in res2.iter().enumerate() {
+                    let (a, x) = (ahat + (4 * k * n) as Buf, se + (2 * k * nb) as Buf);
+                    if dp4a(*pw, n) {
+                        self.stats.dp4a_products.set(self.stats.dp4a_products.get() + 1);
+                        let pk = epl + (4 * 3 * (n / 4) * k) as Buf;
+                        many.push(K3pdaItem { codes: *cw, w_se: *sw, planes: pk, x_se: x, rows: *wrows, cols: n, dots: od + (8 * r0) as Buf, e_acc: og + (4 * r0) as Buf });
+                    } else {
+                        self.dev.k3a(*cw, *sw, a, x, *wrows, n, od + (8 * r0) as Buf, og + (4 * r0) as Buf, aspread, ahits);
+                    }
+                    r0 += *wrows;
                 }
-                r0 += *wrows;
+                self.launch_k3pda_many(&many, aspread, ahits);
             }
-            self.launch_k3pda_many(&many, aspread, ahits);
             // The e outputs (each n2 long) over many blocks (K2MB), the partials in m[15].
             let g2 = n2.div_ceil(THREADS as usize).clamp(1, 256);
             let bp = m[15].get(&self.dev, &self.retired, 24 * e * g2);
@@ -4204,6 +4306,11 @@ impl<D: Device> GpuBackend<D> {
             }
         }
         self.expert_lru.borrow_mut().clear();
+        for (_, (t, _)) in self.expert_tables.borrow_mut().drain() {
+            if let Some(t) = t {
+                dev.free(t.table);
+            }
+        }
         self.stats.expert_bytes.set(0);
         for (_, (b, _)) in self.kda_state.borrow_mut().drain() {
             dev.free(b);
@@ -4430,6 +4537,43 @@ impl<D: Device> GpuBackend<D> {
         let w = fetch(name);
         let (c, s, p) = self.resident_mxfp4(name, &w);
         (c, s, p, w.rows, w.cols)
+    }
+
+    /// Layer `mpre`'s routed experts in one device table ([`ExpertTable`]) when no budget can evict them and every one
+    /// of them is resident with the shapes the chain takes. The layer step then routes on the device. Built once a
+    /// layer and freed with the backend's buffers; `None` is looked at again only after more tensors were uploaded.
+    fn get_expert_table(&self, mpre: &str, num_experts: usize) -> Option<ExpertTable> {
+        if self.expert_budget.is_some() || self.nomid || num_experts == 0 {
+            return None;
+        }
+        let uploaded = self.stats.tensors_uploaded.get();
+        if let Some(&(t, at)) = self.expert_tables.borrow().get(mpre) {
+            if t.is_some() || at == uploaded {
+                return t;
+            }
+        }
+        let built = (|| {
+            let res = self.resident.borrow();
+            let mut words: Vec<u64> = Vec::with_capacity(9 * num_experts);
+            let mut shape = [(0usize, 0usize); 3];
+            for e in 0..num_experts {
+                for (m, w) in ["w1", "w3", "w2"].iter().enumerate() {
+                    let r = res.get(&format!("{mpre}experts.{e}.{w}.weight"))?;
+                    if e == 0 {
+                        shape[m] = (r.rows, r.cols);
+                    } else if shape[m] != (r.rows, r.cols) {
+                        return None;
+                    }
+                    words.extend([r.weights, r.w_se?, u64::from(r.packed)]);
+                }
+            }
+            let ((n, cols), (n3, c3), (n2, c2)) = (shape[0], shape[1], shape[2]);
+            let ok = n3 == n && c3 == cols && c2 == n && n % 32 == 0 && Self::takes_shape(cols) && Self::takes_shape(n);
+            ok.then_some((words, n, cols, n2))
+        })();
+        let t = built.map(|(words, n, cols, n2)| ExpertTable { table: self.upload(bytes_of(&words)), n_experts: num_experts, n, cols, n2 });
+        self.expert_tables.borrow_mut().insert(mpre.to_string(), (t, uploaded));
+        t
     }
 
     fn takes_shape(cols: usize) -> bool {
@@ -4687,7 +4831,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         luts: &Luts,
         fetch: &dyn Fn(&str) -> Rc<Mxfp4Tensor>,
     ) -> Option<(Vec<Af1>, Sites)> {
-        let pend = self.experts_launch(w13, w2, LatentInput::Host(lat8), luts, fetch, None)?;
+        let pend = self.experts_launch(w13, w2, LatentInput::Host(lat8), luts, fetch, None, None)?;
         {
             let _t = span("gpu.kernel");
             self.dev.sync();
@@ -5186,6 +5330,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         };
         let mut kp = None;
         let sel_v;
+        let route;
         {
             let _t = span("gpu.kernel");
             if let Some(state) = state {
@@ -5216,9 +5361,16 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             self.dev.k1(down_q, x2n, lat, hid, ld);
             keep(self.dev.k2m_rows(ld, down_e, og_scalar, lg, lat, blocks(lat), &parts, lv, &lobs));   // K2FR (K2M), blocks(lat) <= gh
             keep(self.dev.k16(lv, lobs.base, lat, gl as u32, lat_a, lat_se, k16o));
-            // The ONE mid-layer read: the selected experts' ids.
-            self.dev.sync();
-            sel_v = vec_of::<i32>(&self.tx_read(sel, 4 * top_k));
+            // The router's ids stay on the device when every expert of the layer is resident: K3PDAS takes them there
+            // (an id out of range sets the router's error word). Otherwise the ONE mid-layer read, so the host binds the
+            // experts' resident buffers by name.
+            route = self.get_expert_table(&mpre, num_experts).map(|t| ExpertRoute { t, sel, k: top_k, errs: ob(23) });
+            sel_v = if route.is_some() {
+                Vec::new()
+            } else {
+                self.dev.sync();
+                vec_of::<i32>(&self.tx_read(sel, 4 * top_k))
+            };
         }
         assert!(sel_v.iter().all(|&e| e >= 0 && (e as usize) < num_experts), "GPU backend: the router selected no valid expert: {sel_v:?}");
         let n13: Vec<(String, String)> = sel_v.iter().map(|e| (format!("{mpre}experts.{e}.w1.weight"), format!("{mpre}experts.{e}.w3.weight"))).collect();
@@ -5229,7 +5381,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         {
             let _t = span("gpu.kernel");
             // 7. The experts, on the latent's MXFP8 where K16 left it; the aggregation; the latent norm; the up projection.
-            ep = self.experts_launch(&i13, &i2, LatentInput::Device(lat_a, lat_se), luts, expert, None);
+            ep = self.experts_launch(&i13, &i2, LatentInput::Device(lat_a, lat_se), luts, expert, None, route.as_ref());
             let epr = ep.as_ref().expect("GPU backend: the layer step's experts were declined after the attention ran");
             let (evals, ebases) = Self::experts_output(epr);
             keep(self.dev.k14m(wts, evals, ebases, top_k, lat, false, blocks(lat), anz, apart, acc, agg, ob(30), ob(39)));

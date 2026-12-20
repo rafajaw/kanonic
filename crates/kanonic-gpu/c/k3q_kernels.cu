@@ -955,6 +955,42 @@ extern "C" __global__ void k3q_k3pda_many(const struct k3q_k3pda_item *items, in
                 (long long *)it->dots, (int32_t *)it->e_acc, spread, hits, (const uint32_t *)it->planes, b - it->block0);
 }
 
+// K3PDAS: K3PDAM with its items derived on the card from the router's selection, so no table crosses the bus and the
+// host does not read `sel` mid-layer. `table` holds, for each expert e of the layer and matrix m (w1, w3, w2), the
+// resident tensor's codes, scale exponents and form at table[3·(3e + m)], [+1] and [+2] (nonzero: packed codes on
+// the activation's planes, K3PDA's form; zero: doubled codes on the activation itself, K3A's).
+// - Batch 1 (`which` 0): items 2s (w1) and 2s + 1 (w3) of slot s < k, `rows` rows of `cols` over the latent (its
+//   planes `planes0`, its values `ahat0`) and scales `xse0`, into dots0 / eacc0 (w1) and dots1 / eacc1 (w3) at s·rows.
+// - Batch 2 (`which` 1): item s (w2) over its own activation (planes at planes0 + s·3·(cols/4) words, values at
+//   ahat0 + s·cols) and scales (xse0 + s·(cols/32)), into dots0 / eacc0 at s·rows.
+// Every item has `rows` rows, so block b serves item b / bpi, its block b % bpi (bpi = ⌈rows / rows a block⌉): the
+// block K3PDAM's search would find for the same items in this order. An id outside [0, n_experts) sets *errs and its
+// blocks do nothing.
+extern "C" __global__ void k3q_k3pda_sel(const unsigned long long *table, const int32_t *sel, int k, int n_experts, int which,
+                                         int rows, int cols, const uint32_t *planes0, const int32_t *ahat0, const int16_t *xse0,
+                                         long long *dots0, int32_t *eacc0, long long *dots1, int32_t *eacc1, unsigned *spread,
+                                         unsigned long long *hits, int *errs) {
+    int per = (int)(blockDim.x / K3Q_WARP);
+    int bpi = (rows + per - 1) / per;
+    int item = (int)blockIdx.x / bpi, lb = (int)blockIdx.x % bpi;
+    int s = which ? item : item / 2, m = which ? 2 : item % 2;
+    if (s >= k) return; /* the same for the whole block */
+    int e = sel[s];
+    if (e < 0 || e >= n_experts) {
+        if (threadIdx.x == 0) atomicOr(errs, 1);
+        return;
+    }
+    const unsigned long long *te = table + 3 * (3 * (size_t)e + (size_t)m);
+    int packed = te[2] != 0;
+    const uint32_t *pl = !packed ? 0 : which ? planes0 + (size_t)s * 3 * (size_t)(cols / 4) : planes0;
+    const int32_t *ah = packed ? 0 : which ? ahat0 + (size_t)s * (size_t)cols : ahat0;
+    const int16_t *xs = which ? xse0 + (size_t)s * (size_t)(cols / 32) : xse0;
+    long long *d = (m == 1 ? dots1 : dots0) + (size_t)s * (size_t)rows;
+    int32_t *ea = (m == 1 ? eacc1 : eacc0) + (size_t)s * (size_t)rows;
+    k3q_k3_body((const void *)(uintptr_t)te[0], packed, (const int16_t *)(uintptr_t)te[1], ah, xs, rows, cols, d, ea, spread,
+                hits, pl, lb);
+}
+
 // K1C: K1 over T activations in one launch, with the accumulators in REGISTERS: a fixed four per thread, so ptxas
 // keeps them in registers (32 in a local array take 256 bytes of stack frame: 2x slower than K1 x T, measured on an
 // A100). Tile: 32 rows x 32 tokens a block, 256 threads; thread (row = tid mod 32,
