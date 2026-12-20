@@ -316,6 +316,114 @@ extern "C" __global__ void k3q_k2mb_encode(const long long *dots, const int32_t 
                       (int)(blockIdx.x % (unsigned)G));
 }
 
+// K2F: K2M in ONE launch (G blocks; blockIdx.x = b, G passed in). Every block reduces ALL n rows itself, with integer
+// operations only: whether a row is nonzero, the finest nonzero grid gmin, E = max(⌈log2 |d|⌉ + g) and
+// L = max(bitlen |d| + g) over the nonzero rows. Then:
+// - the base is K2M's: for m >= 1, ⌈log2(m·2^s)⌉ = ⌈log2 m⌉ + s, and ⌈log2⌉ is monotone, so E is ⌈log2⌉ of K2M's
+//   amax aligned to gmin, plus gmin;
+// - K2M's alignment fails iff some row has bitlen + (g − gmin) > 127, i.e. iff L − gmin > 127: the same error flag;
+// - each block encodes its own rows [b·per, min(n, (b+1)·per)) from their OWN grids. That is the same exact value as
+//   K2M's aligned one, so the same KF19 value: regrid_sat rounds or saturates on the value alone;
+// - block 0 alone computes the observation's aligned amax, as K2M's pass 2 does.
+// `grids` gives each row's grid. Without it (a null pointer) row r's grid is e_rows[r] + *gbase: the dot's row exponents
+// and its input's base, so no `grids_from_base` launch comes first. The caller zeroes sat and err.
+static __device__ int32_t k3q_k2f_grid(const int32_t *grids, const int32_t *e_rows, int32_t gb, int i) {
+    return grids ? grids[i] : e_rows[i] + gb;
+}
+
+static __device__ void k3q_k2f_at(const long long *dots, const int32_t *grids, const int32_t *e_rows, const int32_t *gbase,
+                                   int n, int G, int32_t *out, int32_t *out_base, unsigned long long *amax_lo,
+                                   unsigned long long *amax_hi, int32_t *out_gmin, unsigned long long *sat, int *err, int b) {
+    __shared__ int found_s[K3Q_THREADS], gmin_s[K3Q_THREADS], emax_s[K3Q_THREADS], lmax_s[K3Q_THREADS];
+    __shared__ unsigned long long lo_s[K3Q_THREADS], hi_s[K3Q_THREADS];
+    int t = threadIdx.x, lo, hi;
+    int32_t gb = grids ? 0 : *gbase;
+    int found = 0, gmin = 0, emax = 0, lmax = 0;
+    for (int i = t; i < n; i += blockDim.x) {
+        long long d = dots[i];
+        if (d == 0) continue;
+        int32_t g = k3q_k2f_grid(grids, e_rows, gb, i);
+        uint64_t m = d < 0 ? (uint64_t)0 - (uint64_t)d : (uint64_t)d;
+        int e = k3q_bitlen64(m - 1) + g, l = k3q_bitlen64(m) + g;
+        if (!found || g < gmin) gmin = g;
+        if (!found || e > emax) emax = e;
+        if (!found || l > lmax) lmax = l;
+        found = 1;
+    }
+    found_s[t] = found;
+    gmin_s[t] = gmin;
+    emax_s[t] = emax;
+    lmax_s[t] = lmax;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (t < s && found_s[t + s]) {
+            int f = found_s[t];
+            if (!f || gmin_s[t + s] < gmin_s[t]) gmin_s[t] = gmin_s[t + s];
+            if (!f || emax_s[t + s] > emax_s[t]) emax_s[t] = emax_s[t + s];
+            if (!f || lmax_s[t + s] > lmax_s[t]) lmax_s[t] = lmax_s[t + s];
+            found_s[t] = 1;
+        }
+        __syncthreads();
+    }
+    found = found_s[0];
+    gmin = gmin_s[0];
+    emax = emax_s[0];
+    lmax = lmax_s[0];
+    int bad = found && lmax - gmin > 127;
+    int e = emax - 14;
+    if (e < K3Q_AF1_E_MIN) e = K3Q_AF1_E_MIN;
+    if (e > K3Q_AF1_E_MAX) e = K3Q_AF1_E_MAX;
+    int32_t base = found ? e - K3Q_AF1_BASE_OFFSET : K3Q_AF1_ZERO_BASE;
+    k3q_k2m_slice(n, G, b, &lo, &hi);
+    uint64_t s = 0;
+    int e_enc = 0;
+    for (int i = lo + t; i < hi; i += blockDim.x) {
+        if (!found) {
+            out[i] = 0;
+            continue;
+        }
+        uint64_t s1 = 0;
+        out[i] = k3q_kf19_encode(k3q_from_i64(dots[i]), k3q_k2f_grid(grids, e_rows, gb, i), base, &s1, &e_enc);
+        s += s1;
+    }
+    unsigned long long st = k3q_block_sum64(lo_s, (unsigned long long)s);
+    if (t == 0 && st) atomicAdd(sat, st);
+    if (b == 0) {
+        // The observation (and only block 0's): K2M's aligned amax over every row, on gmin.
+        k3q_i128 amax = {0, 0};
+        int e_al = 0;
+        if (found)
+            for (int i = t; i < n; i += blockDim.x) {
+                k3q_i128 m = k3q_uabs(k3q_af1_aligned(dots[i], k3q_k2f_grid(grids, e_rows, gb, i), gmin, &e_al));
+                if (k3q_ucmp(m, amax) > 0) amax = m;
+            }
+        amax = k3q_block_umax128(lo_s, hi_s, amax);
+        if (t == 0) {
+            *out_base = base;
+            *amax_lo = found ? amax.lo : 0;
+            *amax_hi = found ? amax.hi : 0;
+            *out_gmin = found ? gmin : 0;
+            if (bad) atomicOr(err, 1);
+        }
+    }
+}
+
+extern "C" __global__ void k3q_k2f(const long long *dots, const int32_t *grids, int n, int G, int32_t *out, int32_t *out_base,
+                                   unsigned long long *amax_lo, unsigned long long *amax_hi, int32_t *out_gmin,
+                                   unsigned long long *sat, int *err) {
+    k3q_k2f_at(dots, grids, NULL, NULL, n, G, out, out_base, amax_lo, amax_hi, out_gmin, sat, err, (int)blockIdx.x);
+}
+
+// K2FB: K2F for `vecs` vectors of n rows at once, over vecs·G blocks (K2MB's layout: block bx serves vector bx / G, its
+// block bx % G; vector v's observation at index v). The caller zeroes sat and err.
+extern "C" __global__ void k3q_k2fb(const long long *dots, const int32_t *grids, int n, int G, int32_t *out,
+                                    int32_t *out_base, unsigned long long *amax_lo, unsigned long long *amax_hi,
+                                    int32_t *out_gmin, unsigned long long *sat, int *err) {
+    size_t v = blockIdx.x / (unsigned)G, off = v * (size_t)n;
+    k3q_k2f_at(dots + off, grids + off, NULL, NULL, n, G, out + off, out_base + v, amax_lo + v, amax_hi + v,
+               out_gmin + v, sat + v, err + v, (int)(blockIdx.x % (unsigned)G));
+}
+
 // The dense middle over G blocks, after K2M stored g and u (ga, ua; their bases at *gbase, *ubase).
 // Pass A, element-wise: each element's Q6.9 conversions and SiTU-GLU into act (i64), as K5's body does; per block the
 // partial maxima (6 u64 at part[6b]: g's Q6.9 pre-clamp amax lo/hi, u's, and |act|'s), the Q6.9 saturations atomically.

@@ -59,17 +59,20 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 38] = [
+pub const PINS: [(&str, &str, u64); 41] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
     ("exact", "K2M", 1_748),
+    ("exact", "K2F", 1_748),
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
     ("exact", "K3PDAM", 2_432),
     ("af1b", "K2B", 36),
     ("af1b", "K2MB", 144),
+    ("af1b", "K2FB", 144),
     ("af1b", "K2M", 144),
+    ("af1b", "K2F", 144),
     ("norm", "K8", 40),
     ("norm", "KNM", 160),
     ("dense", "K5D", 33),
@@ -354,17 +357,23 @@ fn af1_outcome<D: Device>(r: &Run<D>, kernel: &str, i: usize, sites: Option<Site
 /// The block counts a multi-block store runs at: one block, two, seven (it does not divide the widths) and 64.
 const MULTI_G: [usize; 4] = [1, 2, 7, 64];
 
-/// One vector's store through K2M at every block count of [`MULTI_G`].
+/// The two multi-block stores a card runs, each under its name: K2M / K2MB's three launches, then K2F / K2FB's one
+/// (`Device::set_fused_store`; the fused one is the default and stays set after the qualification).
+const STORES: [(bool, &str, &str); 2] = [(false, "K2M", "K2MB"), (true, "K2F", "K2FB")];
+
+/// One vector's store through K2M and K2F at every block count of [`MULTI_G`].
 fn k2m_vector<D: Device>(r: &Run<D>, i: usize, dots: &[i64], grids: &[i32], want: &[i32], want_obs: (i32, u64, u64, u64, i32)) -> Result<(), String> {
     let n = dots.len();
     let (d, g) = (r.up(dots), r.up(grids));
-    let kernel = "K2M";
-    for blocks in MULTI_G {
-        let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
-        let (out, obs) = (r.zeros(4 * n), af1_obs(r, 1));
-        let sites = r.dev.k2m(d, g, n, blocks, &parts, out, &obs);
-        af1_outcome(r, kernel, i, sites, out, &obs, n, want, &[want_obs]).map_err(|e| format!("{e} (at {blocks} blocks)"))?;
-        r.compared(kernel, 1);
+    for (fused, kernel, _) in STORES {
+        r.dev.set_fused_store(fused);
+        for blocks in MULTI_G {
+            let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
+            let (out, obs) = (r.zeros(4 * n), af1_obs(r, 1));
+            let sites = r.dev.k2m(d, g, n, blocks, &parts, out, &obs);
+            af1_outcome(r, kernel, i, sites, out, &obs, n, want, &[want_obs]).map_err(|e| format!("{e} (at {blocks} blocks)"))?;
+            r.compared(kernel, 1);
+        }
     }
     Ok(())
 }
@@ -375,24 +384,26 @@ fn k2m_vector<D: Device>(r: &Run<D>, i: usize, dots: &[i64], grids: &[i32], want
 fn k2_record<D: Device>(r: &Run<D>, i: usize, v: &K2) -> Result<(), String> {
     let n = v.dots.len();
     let (d, g) = (r.up(&v.dots), r.up(&v.grids));
-    let kernel = "K2M";
-    for blocks in MULTI_G {
-        let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
-        let (out, obs) = (r.zeros(4 * n), af1_obs(r, 1));
-        let sites = r.dev.k2m(d, g, n, blocks, &parts, out, &obs);
-        r.dev.sync();
-        let at = |e: String| format!("{e} (at {blocks} blocks)");
-        r.same(kernel, i, "value", &r.get::<i32>(out, n), &v.vals).map_err(at)?;
-        r.same(kernel, i, "base", &r.get::<i32>(obs.base, 1), &[v.base]).map_err(at)?;
-        let sat = match sites {
-            Some(s) => s.af1_store_sat,
-            None => {
-                r.same(kernel, i, "error flag", &r.get::<i32>(obs.errs, 1), &[0]).map_err(at)?;
-                r.get::<u64>(obs.sat, 1)[0]
-            }
-        };
-        r.same(kernel, i, "saturations", &[sat as i128], &[v.sat as i128]).map_err(at)?;
-        r.compared(kernel, 1);
+    for (fused, kernel, _) in STORES {
+        r.dev.set_fused_store(fused);
+        for blocks in MULTI_G {
+            let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
+            let (out, obs) = (r.zeros(4 * n), af1_obs(r, 1));
+            let sites = r.dev.k2m(d, g, n, blocks, &parts, out, &obs);
+            r.dev.sync();
+            let at = |e: String| format!("{e} (at {blocks} blocks)");
+            r.same(kernel, i, "value", &r.get::<i32>(out, n), &v.vals).map_err(at)?;
+            r.same(kernel, i, "base", &r.get::<i32>(obs.base, 1), &[v.base]).map_err(at)?;
+            let sat = match sites {
+                Some(s) => s.af1_store_sat,
+                None => {
+                    r.same(kernel, i, "error flag", &r.get::<i32>(obs.errs, 1), &[0]).map_err(at)?;
+                    r.get::<u64>(obs.sat, 1)[0]
+                }
+            };
+            r.same(kernel, i, "saturations", &[sat as i128], &[v.sat as i128]).map_err(at)?;
+            r.compared(kernel, 1);
+        }
     }
     Ok(())
 }
@@ -527,15 +538,18 @@ fn run_af1b<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
             af1_outcome(r, "K2B", i, sites, out, &obs, n, want, want_obs)?;
             r.compared("K2B", vecs as u64);
             r.release();
-            // The whole batch through the multi-block store, every vector over the same number of blocks.
-            for blocks in MULTI_G {
-                let (d, g, out, obs) = (r.up(dots), r.up(grids), r.zeros(4 * vecs * n), af1_obs(r, vecs));
-                let cells = vecs * blocks;
-                let parts = K2mParts { found: r.zeros(4 * cells), gmin: r.zeros(4 * cells), lo: r.zeros(8 * cells), hi: r.zeros(8 * cells) };
-                let sites = r.dev.k2mb(d, g, n, vecs, blocks, &parts, out, &obs);
-                af1_outcome(r, "K2MB", i, sites, out, &obs, n, want, want_obs).map_err(|e| format!("{e} (at {blocks} blocks)"))?;
-                r.compared("K2MB", vecs as u64);
-                r.release();
+            // The whole batch through the multi-block stores (K2MB, then K2FB), every vector over the same number of blocks.
+            for (fused, _, kernel) in STORES {
+                r.dev.set_fused_store(fused);
+                for blocks in MULTI_G {
+                    let (d, g, out, obs) = (r.up(dots), r.up(grids), r.zeros(4 * vecs * n), af1_obs(r, vecs));
+                    let cells = vecs * blocks;
+                    let parts = K2mParts { found: r.zeros(4 * cells), gmin: r.zeros(4 * cells), lo: r.zeros(8 * cells), hi: r.zeros(8 * cells) };
+                    let sites = r.dev.k2mb(d, g, n, vecs, blocks, &parts, out, &obs);
+                    af1_outcome(r, kernel, i, sites, out, &obs, n, want, want_obs).map_err(|e| format!("{e} (at {blocks} blocks)"))?;
+                    r.compared(kernel, vecs as u64);
+                    r.release();
+                }
             }
             for v in 0..vecs {
                 k2m_vector(r, i, &dots[v * n..(v + 1) * n], &grids[v * n..(v + 1) * n], &want[v * n..(v + 1) * n], want_obs[v])

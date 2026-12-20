@@ -761,23 +761,40 @@ fn the_batched_af1_store_matches_the_machine() {
     let (mo, memu) = (out.join("check_af1b_multi.o"), out.join("check_af1b_multi"));
     ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DK3Q_EMULATE_MULTI", "-c", "-o"]).arg(&mo).arg(&c).status().expect("run gcc"), "gcc");
     ok(Command::new("g++").arg("-pthread").arg("-o").arg(&memu).arg(&mo).arg(&eo).status().expect("link"), "the link");
-    for threads in ["32", "256"] {
-        let run = Command::new(&memu).arg(&vectors).env("K3Q_EMU_THREADS", threads).output().expect("run the emulated K2M");
-        let text = String::from_utf8_lossy(&run.stdout);
-        println!("emulated K2M (G = 1, 2, 7, 64), {threads} threads a block:\n{text}");
-        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
-        assert!(text.contains("AF1B_FAILS: 0") && run.status.success(), "the emulated K2M differs from the machine");
+    // The same vectors through K2F, ONE launch (K3Q_EMU_K2F=1), and through K2M's three.
+    for (k2f, name) in [("0", "K2M"), ("1", "K2F")] {
+        for threads in ["32", "256"] {
+            let run = Command::new(&memu).arg(&vectors).env("K3Q_EMU_THREADS", threads).env("K3Q_EMU_K2F", k2f).output().expect("run the emulated store");
+            let text = String::from_utf8_lossy(&run.stdout);
+            println!("emulated {name} (G = 1, 2, 7, 64), {threads} threads a block:\n{text}");
+            eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+            assert!(text.contains("AF1B_FAILS: 0") && run.status.success(), "the emulated {name} differs from the machine");
+        }
     }
     // Each batch through K2MB (vecs·G blocks) at G = 1, 2, 7, 64, outputs poisoned.
     let (bo, bemu) = (out.join("check_af1b_multib.o"), out.join("check_af1b_multib"));
     ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DK3Q_EMULATE_MULTIB", "-c", "-o"]).arg(&bo).arg(&c).status().expect("run gcc"), "gcc");
     ok(Command::new("g++").arg("-pthread").arg("-o").arg(&bemu).arg(&bo).arg(&eo).status().expect("link"), "the link");
+    for (k2f, name) in [("0", "K2MB"), ("1", "K2FB")] {
+        for threads in ["32", "256"] {
+            let run = Command::new(&bemu).arg(&vectors).env("K3Q_EMU_THREADS", threads).env("K3Q_EMU_K2F", k2f).output().expect("run the emulated batched store");
+            let text = String::from_utf8_lossy(&run.stdout);
+            println!("emulated {name} (G = 1, 2, 7, 64), {threads} threads a block:\n{text}");
+            eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+            assert!(text.contains("AF1B_FAILS: 0") && run.status.success(), "the emulated {name} differs from the machine");
+        }
+    }
+    // K2F against K2M where the machine's vectors cannot reach: the device's alignment limit (check_k2f.c). The same
+    // error flag in the same vectors, and every word equal where it is clear.
+    let (ko, kemu) = (out.join("check_k2f.o"), out.join("check_k2f"));
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&ko).arg(dir.join("check_k2f.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&kemu).arg(&ko).arg(&eo).status().expect("link"), "the link");
     for threads in ["32", "256"] {
-        let run = Command::new(&bemu).arg(&vectors).env("K3Q_EMU_THREADS", threads).output().expect("run the emulated K2MB");
+        let run = Command::new(&kemu).env("K3Q_EMU_THREADS", threads).output().expect("run the K2F edge check");
         let text = String::from_utf8_lossy(&run.stdout);
-        println!("emulated K2MB (G = 1, 2, 7, 64), {threads} threads a block:\n{text}");
+        println!("K2F against K2M at the alignment limit, {threads} threads a block:\n{text}");
         eprintln!("{}", String::from_utf8_lossy(&run.stderr));
-        assert!(text.contains("AF1B_FAILS: 0") && run.status.success(), "the emulated K2MB differs from the machine");
+        assert!(text.contains(" 0 fail") && run.status.success(), "K2F and K2M part at the alignment limit");
     }
 }
 

@@ -209,6 +209,10 @@ pub trait Device {
     fn ktimer(&self) -> Option<Rc<crate::cuda::KTimer>> {
         None
     }
+    /// Store AF1 through K2F / K2FB (ONE launch a store) when `on`, through K2M / K2MB (three) otherwise: the card's
+    /// A/B (`--gpu-off k2f`). Both give the machine's bytes; the qualification checks both at open. A device that
+    /// computes on the host (this default) has one store.
+    fn set_fused_store(&self, _on: bool) {}
     /// K5: `experts` MoE middles, expert k's batch-1 rows at `gd`/`gg` and `ud`/`ug` + k·n, its MXFP8
     /// activation written to `ahat` + k·n and `se` + k·n/32. A device that computes on the host returns the Sites the
     /// conversions recorded; a GPU launches without waiting, returns `None`, and leaves `k3q_mid_stats` per expert in
@@ -867,6 +871,10 @@ pub struct CudaDevice {
     kgr: *mut c_void,
     k2m: [*mut c_void; 3],
     k2mb: [*mut c_void; 3],
+    /// K2F and K2FB: K2M and K2MB in one launch each; taken while `fused_store` holds (the default).
+    k2f: *mut c_void,
+    k2fb: *mut c_void,
+    fused_store: Cell<bool>,
     k3a: *mut c_void,
     kpl: *mut c_void,
     k3pda: *mut c_void,
@@ -946,6 +954,7 @@ impl CudaDevice {
         let kgr = cu.function(m, "k3q_grids_from_base")?;
         let k2m = [cu.function(m, "k3q_k2m_grid")?, cu.function(m, "k3q_k2m_amax")?, cu.function(m, "k3q_k2m_encode")?];
         let k2mb = [cu.function(m, "k3q_k2mb_grid")?, cu.function(m, "k3q_k2mb_amax")?, cu.function(m, "k3q_k2mb_encode")?];
+        let (k2f, k2fb) = (cu.function(m, "k3q_k2f")?, cu.function(m, "k3q_k2fb")?);
         let knm = [cu.function(m, "k3q_knm_sumsq")?, cu.function(m, "k3q_knm_elems")?, cu.function(m, "k3q_knm_final")?];
         let k11m = [cu.function(m, "k3q_k11m_parts")?, cu.function(m, "k3q_k11m_score")?, cu.function(m, "k3q_k11m_out")?];
         let k14m = [cu.function(m, "k3q_aggm_nz")?, cu.function(m, "k3q_aggm_acc")?, cu.function(m, "k3q_aggm_store")?];
@@ -961,7 +970,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, fused_store: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1392,10 +1401,20 @@ impl Device for CudaDevice {
         let (mut e, mut b, mut bs, mut ni, mut o, mut os) = (e_rows, base.base, base.stride as i64, n as i32, out.base, out.stride as i64);
         ok(self.cu.launch(self.kgrb, vecs as u32, THREADS, &mut [arg(&mut e), arg(&mut b), arg(&mut bs), arg(&mut ni), arg(&mut o), arg(&mut os)]));
     }
+    fn set_fused_store(&self, on: bool) {
+        self.fused_store.set(on);
+    }
     fn k2m(&self, dots: Buf, grids: Buf, n: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
         let (mut d, mut gr, mut ni, mut gi) = (dots, grids, n as i32, g as i32);
         let (mut pf, mut pg, mut pl, mut ph) = (p.found, p.gmin, p.lo, p.hi);
         let (mut o, mut b, mut lo, mut hi, mut gm, mut s, mut er) = (out, obs.base, obs.amax_lo, obs.amax_hi, obs.gmin, obs.sat, obs.errs);
+        if self.fused_store.get() {
+            ok(self.cu.launch(self.k2f, g as u32, THREADS, &mut [
+                arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut o), arg(&mut b), arg(&mut lo), arg(&mut hi), arg(&mut gm),
+                arg(&mut s), arg(&mut er),
+            ]));
+            return None;
+        }
         ok(self.cu.launch(self.k2m[0], g as u32, THREADS, &mut [arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut pf), arg(&mut pg)]));
         ok(self.cu.launch(self.k2m[1], g as u32, THREADS, &mut [
             arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut pf), arg(&mut pg), arg(&mut pl), arg(&mut ph), arg(&mut er),
@@ -1411,6 +1430,13 @@ impl Device for CudaDevice {
         let (mut pf, mut pg, mut pl, mut ph) = (p.found, p.gmin, p.lo, p.hi);
         let (mut o, mut b, mut lo, mut hi, mut gm, mut s, mut er) = (out, obs.base, obs.amax_lo, obs.amax_hi, obs.gmin, obs.sat, obs.errs);
         let grid = (vecs * g) as u32;
+        if self.fused_store.get() {
+            ok(self.cu.launch(self.k2fb, grid, THREADS, &mut [
+                arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut o), arg(&mut b), arg(&mut lo), arg(&mut hi), arg(&mut gm),
+                arg(&mut s), arg(&mut er),
+            ]));
+            return None;
+        }
         ok(self.cu.launch(self.k2mb[0], grid, THREADS, &mut [arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut pf), arg(&mut pg)]));
         ok(self.cu.launch(self.k2mb[1], grid, THREADS, &mut [
             arg(&mut d), arg(&mut gr), arg(&mut ni), arg(&mut gi), arg(&mut pf), arg(&mut pg), arg(&mut pl), arg(&mut ph), arg(&mut er),
@@ -2138,6 +2164,8 @@ pub struct GpuOptions {
     pub off_dsa: bool,
     /// The chunked layer steps off (the KDA layer's, the MLA halves', the FFN halves').
     pub off_chunk: bool,
+    /// The one-launch AF1 stores off (K2F, K2FB): every store through K2M / K2MB's three launches.
+    pub off_k2f: bool,
     /// The device memory the experts may hold, in MiB (none: no budget).
     pub expert_budget_mb: Option<usize>,
     /// The opt-in FP64 dense route on a card with FP64 and cuBLAS.
@@ -2148,7 +2176,7 @@ pub struct GpuOptions {
 
 impl GpuOptions {
     /// Turn off the kernel family `name` (`mid`, `kda`, `norm`, `shared`, `katt`, `layer`, `mla`, `dsa`,
-    /// `chunk`): `false` for a name it does not know.
+    /// `chunk`, `k2f`): `false` for a name it does not know.
     pub fn turn_off(&mut self, name: &str) -> bool {
         let f = match name {
             "mid" => &mut self.off_mid,
@@ -2160,6 +2188,7 @@ impl GpuOptions {
             "mla" => &mut self.off_mla,
             "dsa" => &mut self.off_dsa,
             "chunk" => &mut self.off_chunk,
+            "k2f" => &mut self.off_k2f,
             _ => return false,
         };
         *f = true;
@@ -2412,8 +2441,9 @@ impl<D: Device> GpuBackend<D> {
     /// The backend over `dev` with the caller's routing (the library reads no environment).
     pub fn build(dev: D, opts: GpuOptions) -> GpuBackend<D> {
         let GpuOptions { off_mid: nomid, off_kda: nokda, off_norm: nonorm, off_shared: noshared, off_katt: nokatt, off_layer, off_mla: nomla,
-                         off_dsa: nodsa, off_chunk: nochunk, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
+                         off_dsa: nodsa, off_chunk: nochunk, off_k2f, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
         let layer_step = !off_layer;
+        dev.set_fused_store(!off_k2f);
         let expert_budget = expert_budget_mb.map(|mb| mb << 20);
         let ktimer = dev.ktimer();
         let fp64 = if dev.has_fp64() && fp64_asked {

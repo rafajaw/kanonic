@@ -92,8 +92,26 @@ extern "C" void emu_dense_middle(const int64_t *gd, const int32_t *gg, const int
     if (g2[64] != INT32_MIN || g2[69 + 64] != INT32_MIN) *err = 1;
 }
 
+// K3Q_EMU_K2F=1 in the environment: the multi-block stores below run as K2F / K2FB (ONE launch) instead of K2M / K2MB
+// (three), so tests/exact.rs checks both on the same vectors.
+static bool emu_k2f() {
+    const char *s = std::getenv("K3Q_EMU_K2F");
+    return s && s[0] == '1';
+}
+
+// K2F: one vector's to_af1 over G blocks in ONE launch; sat and err zeroed here (check_k2f.c calls it beside K2M).
+extern "C" void emu_to_af1_fused(const int64_t *dots, const int32_t *grids, int n, int G, int32_t *out, int32_t *base,
+                                 uint64_t *sat, uint64_t *amax_lo, uint64_t *amax_hi, int32_t *gmin, int *err) {
+    *sat = 0;
+    *err = 0;
+    emu_launch((unsigned)G, [&] {
+        k3q_k2f((const long long *)dots, grids, n, G, out, base, (unsigned long long *)amax_lo,
+                (unsigned long long *)amax_hi, gmin, (unsigned long long *)sat, err);
+    });
+}
+
 // K2M: one vector's to_af1 over G blocks, the three passes as three launches (as the backend launches
-// them); sat and err zeroed here.
+// them); sat and err zeroed here. With K3Q_EMU_K2F=1, K2F's one launch.
 extern "C" void emu_to_af1_multi(const int64_t *dots, const int32_t *grids, int n, int G, int32_t *out, int32_t *base,
                                  uint64_t *sat, uint64_t *amax_lo, uint64_t *amax_hi, int32_t *gmin, int *err) {
     std::vector<int> pf((size_t)G);
@@ -102,6 +120,10 @@ extern "C" void emu_to_af1_multi(const int64_t *dots, const int32_t *grids, int 
     *sat = 0;
     *err = 0;
     const long long *d = (const long long *)dots;
+    if (emu_k2f()) {
+        emu_to_af1_fused(dots, grids, n, G, out, base, sat, amax_lo, amax_hi, gmin, err);
+        return;
+    }
     emu_launch((unsigned)G, [&] { k3q_k2m_grid(d, grids, n, G, pf.data(), pg.data()); });
     emu_launch((unsigned)G, [&] { k3q_k2m_amax(d, grids, n, G, pf.data(), pg.data(), pl.data(), ph.data(), err); });
     emu_launch((unsigned)G, [&] {
@@ -124,6 +146,13 @@ extern "C" void emu_to_af1_multib(const int64_t *dots, const int32_t *grids, int
     }
     const long long *d = (const long long *)dots;
     unsigned grid = (unsigned)vg;
+    if (emu_k2f()) {
+        emu_launch(grid, [&] {
+            k3q_k2fb(d, grids, n, G, out, base, (unsigned long long *)amax_lo, (unsigned long long *)amax_hi, gmin,
+                     (unsigned long long *)sat, err);
+        });
+        return;
+    }
     emu_launch(grid, [&] { k3q_k2mb_grid(d, grids, n, G, pf.data(), pg.data()); });
     emu_launch(grid, [&] { k3q_k2mb_amax(d, grids, n, G, pf.data(), pg.data(), pl.data(), ph.data(), err); });
     emu_launch(grid, [&] {

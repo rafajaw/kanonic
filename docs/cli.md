@@ -139,7 +139,7 @@ commits: the tests check the routed runs byte-identical.
 | `--threads N` | every command that runs the machine | the worker threads of a parallel load or step |
 | `--section-times 1` | every command that runs the machine | print the per-section timing at the end (`TIMING` lines) |
 | `--kernel-times 1` | every command with `--gpu` | on a card, time each kernel (`KTIME` lines); it synchronizes at every launch, so it slows the run it measures |
-| `--gpu-off LIST` | every command with `--gpu` | kernel families off, comma-separated: `mid` (the MoE middle: its products on the CPU), `kda`, `norm`, `shared`, `katt`, `layer` (the whole-layer step), `mla`, `dsa`, `chunk` (the chunked layer steps: every token through the one-token step; the card's A/B) |
+| `--gpu-off LIST` | every command with `--gpu` | kernel families off, comma-separated: `mid` (the MoE middle: its products on the CPU), `kda`, `norm`, `shared`, `katt`, `layer` (the whole-layer step), `mla`, `dsa`, `chunk` (the chunked layer steps: every token through the one-token step; the card's A/B), `k2f` (the AF1 stores in one launch: off, each takes K2M's three; the card's A/B) |
 | `--gpu-fp64 1` | every command with `--gpu` | the opt-in FP64 dense route on a card with FP64 and cuBLAS, for chunks of 512 tokens or more (a prompt's, a replay's); a replay then runs in 2,048-token tiles. Checked against the integer ALU on its first use; its exactness bound (every partial sum below 2^53) checked on every call |
 | `--gpu-expert-budget-mb N` | every command with `--gpu` | the device memory the experts may hold |
 | `--gpu-devices N` | `claim`, `check-tokens`, `challenge` (with `--gpu`) | the devices the model is spread over, split by layers: each holds a contiguous range of layers, the last also the head; `--gpu host` makes N host devices, a PTX opens cards 0 to N−1, each qualified on `--gpu-test-vectors`; the expert budget is each device's; 1 when absent. The posts are the same bytes at any N |
@@ -162,8 +162,8 @@ switch, is a switch that silently did nothing).
 | `K3Q_GPU_FP64` | `kanonic-gpu-check` only | `1`: the FP64 route its `--fp64-lifetime` run exercises (the binaries' flag is `--gpu-fp64 1`) |
 | `K3Q_VERIFY_COUNTS` | `kanonic-tools` (the verifier) | TESTING: when exactly `1`, one exact stderr marker at each preflight, model load and adjudication (`VERIFY_PREFLIGHT`, `VERIFY_MODEL_LOAD`, `VERIFY_ADJUDICATION`) |
 
-Read only by the tests (setting one changes nothing in the binary): `K3Q_EMU_THREADS`, `K3Q_EXPERTS`, `K3Q_K31_CKPT`,
-`K3Q_K31_CONFIG`, `K3Q_K31_FETCH`, `K3Q_K31_HALF`, `K3Q_K31_KEEP`, `K3Q_K31_PIECE`, `K3Q_K31_TIKTOKEN`,
+Read only by the tests (setting one changes nothing in the binary): `K3Q_EMU_K2F`, `K3Q_EMU_THREADS`, `K3Q_EXPERTS`,
+`K3Q_K31_CKPT`, `K3Q_K31_CONFIG`, `K3Q_K31_FETCH`, `K3Q_K31_HALF`, `K3Q_K31_KEEP`, `K3Q_K31_PIECE`, `K3Q_K31_TIKTOKEN`,
 `K3Q_K31_TOKENIZER_CONFIG`, `K3Q_K31_TOKENIZER_VECTORS`, `K3Q_LAYER`, `K3Q_PASSES`, `K3Q_SHARD_DIR`, `K3Q_SHIM_HOST`;
 and by the C checker `check_exact.c`, `K3Q_EXACT_ONLY`.
 
