@@ -24,7 +24,19 @@ use crate::layout::TrenchDigests;
 use crate::posts::TrenchPost;
 use crate::request::{InferenceRequest, SamplerParams, Start};
 use kanonic_tree::rules::Digest as Bytes32;
-use crate::state_tree::{absorb_mla, commit_root_with, commit_roots_with, commit_state, state_root_of_layers, MlaAccumulator};
+use crate::state_tree::{absorb_mla, commit_root_with, commit_roots_with_heads, commit_state, state_root_of_layers, MlaAccumulator};
+
+/// A commit's state root and layer roots. With the states on the device and the rebuilt-root check not
+/// due, the KDA heads are hashed where the states are and only the conv windows come back
+/// (`Model::commit_device_heads`): the states stay on the device. Otherwise (no device, a state it does not hold, or the
+/// check due: it reads the whole host state) the state is synced and hashed here, as before.
+fn commit_now(model: &Model, state: &mut State, acc: &mut MlaAccumulator, on_device: bool, check_due: bool) -> ([u64; DIGEST], Vec<[u64; DIGEST]>) {
+    let heads = if on_device && !check_due { model.commit_device_heads(state) } else { None };
+    if heads.is_none() && on_device {
+        model.sync_state(state);
+    }
+    commit_roots_with_heads(state, heads.as_deref(), acc)
+}
 use crate::trace::{step_traced_leaves, ChunkTraceCollector, TraceCollector, TraceDigests};
 
 /// A lie the run tells on purpose (TESTING). Each names the position `P` (the pass behind it is pass `P - 1`) where the
@@ -402,11 +414,9 @@ pub fn run_token_claim_with(
             let committed = committed_at(b);
             let t_com = Instant::now();
             if committed {
-                if on_device {
-                    model.sync_state(&mut state);
-                }
-                let (root, layers) = commit_roots_with(&state, &mut acc);
-                if check_every > 0 && (b % check_every == 0 || b == total) {
+                let check_due = check_every > 0 && (b % check_every == 0 || b == total);
+                let (root, layers) = commit_now(model, &mut state, &mut acc, on_device, check_due);
+                if check_due {
                     assert_eq!(root, commit_state(&state).root, "prefill P1: the incremental root differs from the rebuilt root at position {b}");
                 }
                 p.commits.insert(i, (root, layers));
@@ -567,11 +577,9 @@ pub fn run_token_claim_with(
             let t_com = Instant::now();
             let mut end_layers: Vec<[u64; DIGEST]> = Vec::new();
             let state_pub = if committed {
-                if on_device {
-                    model.sync_state(&mut state);
-                }
-                let (root, layers) = commit_roots_with(&state, &mut acc);
-                if (check_every > 0 && (i + 1) % check_every == 0) || i + 1 == end {
+                let check_due = (check_every > 0 && (i + 1) % check_every == 0) || i + 1 == end;
+                let (root, layers) = commit_now(model, &mut state, &mut acc, on_device, check_due);
+                if check_due {
                     assert_eq!(root, commit_state(&state).root, "P1: the incremental root differs from the rebuilt root at position {}", i + 1);
                 }
                 end_layers = layers;
@@ -650,7 +658,10 @@ pub fn run_token_claim_with(
                 (logits, Some(d))
             }
         };
-        let reads_state = committed || matches!(&seed_lie, Some(Seed::HiddenState(p)) | Some(Seed::StateLeaf(p)) if *p == i + 1);
+        // The host copy is read here by a seed at this position and by the commit's rebuilt-root check; a commit alone
+        // hashes the heads where the states are (`commit_now`).
+        let check_due = committed && ((check_every > 0 && (i + 1) % check_every == 0) || i + 1 == end);
+        let reads_state = check_due || matches!(&seed_lie, Some(Seed::HiddenState(p)) | Some(Seed::StateLeaf(p)) if *p == i + 1);
         if on_device && reads_state {
             model.sync_state(&mut state);
         }
@@ -681,7 +692,7 @@ pub fn run_token_claim_with(
         // At a committed position the layer roots come with the state root; a trench's kept digests hold them.
         let mut end_layers: Vec<[u64; DIGEST]> = Vec::new();
         let state_root = if committed {
-            let (root, layers) = commit_roots_with(&state, &mut acc);
+            let (root, layers) = commit_now(model, &mut state, &mut acc, on_device, check_due);
             end_layers = layers;
             Some(root)
         } else {

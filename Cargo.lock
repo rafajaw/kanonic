@@ -176,6 +176,8 @@ dependencies = [
  "kanonic-dispute",
  "kanonic-load",
  "kanonic-machine",
+ "kanonic-tags",
+ "kanonic-tree",
 ]
 
 [[package]]

@@ -61,7 +61,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 51] = [
+pub const PINS: [(&str, &str, u64); 52] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -90,6 +90,7 @@ pub const PINS: [(&str, &str, u64); 51] = [
     ("kprep", "K9", 7),
     ("kprep", "K6", 9),
     ("kprep", "K6P", 9),
+    ("kprep", "K24", 5),
     ("mix", "K11", 9),
     ("mix", "K11M", 36),
     ("mix", "K11MB", 72),
@@ -1942,7 +1943,34 @@ fn run_kprep<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
         }
     }
     f.end().map_err(bad)?;
-    k6_records(r)
+    k6_records(r)?;
+    leaf_records(r)
+}
+
+/// K24 (BLAKE3 of the state tree's leaves): `TREE_LEAF` and int32 values drawn here, at 0, 1, 250, 251 (one
+/// chunk, then two, around the tag's 24 bytes) and 16,384 values (K3.1's head, 65 chunks), each as two messages a
+/// stride apart; every digest held to the tree's own `value_leaf`.
+fn leaf_records<D: Device>(r: &Run<D>) -> Result<(), String> {
+    let mut x = 0x9E6C_63D0_676A_9A99u64;
+    let tag: &[u8] = kanonic_tags::TREE_LEAF;
+    let bt = r.up(tag);
+    for (rec, elems) in [0usize, 1, 250, 251, 16_384].into_iter().enumerate() {
+        let vals: Vec<i32> = (0..elems)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 32) as u32 as i32
+            })
+            .collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let want = kanonic_tree::rules::value_leaf(&bytes);
+        let two = [vals.clone(), vals].concat();
+        let (bd, bo) = (r.up(&two), r.zeros(64));
+        r.dev.blake3_leaves(bt, tag, bd, elems, elems, 2, bo);
+        r.dev.sync();
+        r.same("K24", rec + 1, "the two digests", &r.get::<u8>(bo, 64), &[want, want].concat()).map_err(|e| format!("{e} ({elems} values)"))?;
+        r.compared("K24", 1);
+    }
+    Ok(())
 }
 
 /// K6 and K6P (the KDA recurrence: a thread a state column, and several): records

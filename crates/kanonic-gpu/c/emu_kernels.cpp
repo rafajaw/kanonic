@@ -267,6 +267,12 @@ extern "C" void emu_sig_gate(const int32_t *vals, const int32_t *base, int n, co
     for (int i = 0; i < 3; i++) words[i] = w[i];
 }
 
+// K24, BLAKE3 of `leaves` messages (check_blake3.c), a block a message.
+extern "C" void emu_blake3_leaves(const uint8_t *prefix, int plen, const int32_t *data, long long stride, long long elems, int leaves,
+                                  uint32_t *out) {
+    emu_launch((unsigned)leaves, [&] { k3q_blake3_leaves(prefix, plen, data, stride, elems, out); });
+}
+
 // k3q_planes alone (check_k3dp8.c reads the groups' marks).
 extern "C" void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
     emu_launch(2, [&] { k3q_planes(ahat, n, vecs, planes); });

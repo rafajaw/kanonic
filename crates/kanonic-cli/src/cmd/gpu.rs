@@ -289,6 +289,9 @@ pub(crate) fn report_device(name: &str, st: &kanonic_gpu::backend::GpuStats) {
             st.mla_appends.get(), st.mla_rows.get(), st.mla_grows.get()
         );
     }
+    if st.leaf_hashes.get() > 0 {
+        eprintln!("STATE LEAVES: {} KDA head leaves hashed on the device (the states left there at a commit)", st.leaf_hashes.get());
+    }
     if st.mla_halves.get() > 0 {
         eprintln!("MLA PASSES: {} on the device as one chain; {} of them read their scores to select", st.mla_halves.get(), st.mla_score_reads.get());
     }

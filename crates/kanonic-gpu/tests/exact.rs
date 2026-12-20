@@ -726,6 +726,77 @@ fn write_af1b_vectors(path: &Path) -> Af1bHard {
     h
 }
 
+/// K24 (check_blake3.c): BLAKE3 of a prefix and int32 values read in place, the state's leaves on the card, emulated,
+/// against the TREE's own rule: kanonic-tree's `value_leaf` (BLAKE3 of TREE_LEAF and the value) for the
+/// TREE_LEAF prefix, the blake3 crate for the others (no prefix, 3 bytes, 64). Lengths on each side of the chunk
+/// boundaries at 1, 2, 3, 4, 8, 16, 64, 65 and 127 chunks (the subtree stack's shapes), 0 bytes, and K3.1's head (64 KiB).
+#[test]
+#[ignore = "needs gcc and g++: the CPU check of K24"]
+fn the_state_leaf_hash_matches_the_tree() {
+    let out = root().join("out/gpu");
+    std::fs::create_dir_all(&out).expect("out/gpu");
+    let path = out.join("blake3_vectors.bin");
+    let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next = || {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 32) as u32 as i32
+    };
+    let tag: &[u8] = kanonic_tags::TREE_LEAF;
+    let prefixes: [&[u8]; 4] = [tag, b"", b"abc", &[0x5Au8; 64]];
+    let mut recs: Vec<(Vec<u8>, Vec<i32>)> = Vec::new();
+    for (pi, prefix) in prefixes.iter().enumerate() {
+        let mut lens: Vec<usize> = vec![prefix.len(), prefix.len() + 4];
+        for k in [1usize, 2, 3, 4, 8, 16, 64, 65, 127] {
+            for d in [-4i64, 0, 4] {
+                let len = (1024 * k) as i64 + d;
+                if len >= prefix.len() as i64 && (len - prefix.len() as i64) % 4 == 0 {
+                    lens.push(len as usize);
+                }
+            }
+        }
+        if pi == 0 {
+            lens.push(prefix.len() + 4 * 128 * 128);
+        }
+        for len in lens {
+            let elems = (len - prefix.len()) / 4;
+            recs.push((prefix.to_vec(), (0..elems).map(|_| next()).collect()));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+    for (prefix, vals) in &recs {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let want: [u8; 32] = if prefix.as_slice() == tag {
+            kanonic_tree::rules::value_leaf(&bytes)
+        } else {
+            let mut h = blake3::Hasher::new();
+            h.update(prefix);
+            h.update(&bytes);
+            *h.finalize().as_bytes()
+        };
+        buf.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&bytes);
+        buf.extend_from_slice(&want);
+    }
+    std::fs::write(&path, &buf).expect("write the BLAKE3 vectors");
+    println!("K24 records: {}", recs.len());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("c");
+    let ok = |s: std::process::ExitStatus, what: &str| assert!(s.success(), "{what} failed");
+    let (eo, co, exe) = (out.join("emu_blake3.o"), out.join("check_blake3.o"), out.join("check_blake3"));
+    ok(Command::new("g++").args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&eo).arg(dir.join("emu_kernels.cpp")).status().expect("run g++"), "g++");
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&co).arg(dir.join("check_blake3.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&exe).arg(&co).arg(&eo).status().expect("link"), "the link");
+    for threads in ["32", "256"] {
+        let run = Command::new(&exe).arg(&path).env("K3Q_EMU_THREADS", threads).output().expect("run the K24 check");
+        let text = String::from_utf8_lossy(&run.stdout);
+        println!("K24, {threads} threads a block:\n{text}");
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.contains(" 0 fail") && run.status.success(), "K24 differs from the tree's hash");
+    }
+}
+
 /// K23 (check_gate.c): the MLA gate (`ops::sig_gate_q115`: AF1 to Q6.9, the sigmoid LUT), the header's sequential form
 /// and the emulated kernel at 1, 3 and 64 blocks, against vectors the MACHINE writes here: its outputs and the two Sites
 /// the conversion records (the "af1_q69" saturations, the "af1_q69_preclamp" maximum), through the fixture's LUT.

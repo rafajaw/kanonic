@@ -884,7 +884,21 @@ pub(crate) fn commit_root_with(st: &State, acc: &mut MlaAccumulator) -> [u64; DI
 /// [`commit_root_with`], with each layer's record root beside the state root: what an operator keeps of a trench's end
 /// state (`layout::TrenchDigests`), at no hashing beyond the root's own.
 pub(crate) fn commit_roots_with(st: &State, acc: &mut MlaAccumulator) -> ([u64; DIGEST], Vec<[u64; DIGEST]>) {
-    let kda = kda_leaf_digests(st);
+    commit_roots_with_heads(st, None, acc)
+}
+
+/// [`commit_roots_with`] with the KDA head leaves given (`heads`: layer order then head order, the 32-byte digests a
+/// device hashed where the states are, `Model::commit_device_heads`), so the host copy of every head's S is not read; the
+/// windows and the MLA caches from `st` as always. `None`: the heads hashed from `st` ([`kda_leaf_digests`]).
+pub(crate) fn commit_roots_with_heads(st: &State, heads: Option<&[[u8; 32]]>, acc: &mut MlaAccumulator) -> ([u64; DIGEST], Vec<[u64; DIGEST]>) {
+    let kda = match heads {
+        Some(h) => {
+            let want: usize = kda_layers(st).map(|ls| ls.heads).sum();
+            assert_eq!(h.len(), want, "the device's head leaves are not one a head");
+            h.iter().map(rules::to_words).collect()
+        }
+        None => kda_leaf_digests(st),
+    };
     let conv = conv_leaf_digests(st);
     absorb_mla(st, acc);
     // Each MLA layer's ROOT from its held tree (never a clone of the tree: that is the cost the accumulator removes).

@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 kanonic-machine = { path = "../kanonic-machine" }
 kanonic-load = { path = "../kanonic-load" }
+kanonic-tree = { path = "../kanonic-tree" }
+kanonic-tags = { path = "../kanonic-tags" }
 blake3.workspace = true
 
 [dev-dependencies]

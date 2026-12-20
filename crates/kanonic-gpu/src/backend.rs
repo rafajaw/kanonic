@@ -327,6 +327,21 @@ pub trait Device {
         self.write(out_rot, bytes_of(&r));
         Some(sites)
     }
+    /// K24: BLAKE3 of `leaves` messages, message m the prefix (`prefix` on the device, `prefix_host` its bytes) and then
+    /// `elems` int32 values LE at `data` + m·stride (elements), each digest's 32 bytes at `out` + 32m, a block a message.
+    /// This default reads the values back and hashes prefix ‖ bytes with the blake3 crate (for `TREE_LEAF` that is the
+    /// tree's `value_leaf`).
+    #[allow(clippy::too_many_arguments)]
+    fn blake3_leaves(&self, prefix: Buf, prefix_host: &[u8], data: Buf, stride: usize, elems: usize, leaves: usize, out: Buf) {
+        let _ = prefix;
+        for m in 0..leaves {
+            let bytes = self.read(data + (4 * stride * m) as Buf, 4 * elems);
+            let mut h = blake3::Hasher::new();
+            h.update(prefix_host);
+            h.update(&bytes);
+            self.write(out + (32 * m) as Buf, h.finalize().as_bytes());
+        }
+    }
     /// The per-kernel device timer, when the device has one and it is on (`--kernel-times 1`).
     fn ktimer(&self) -> Option<Rc<crate::cuda::KTimer>> {
         None
@@ -1161,6 +1176,8 @@ pub struct CudaDevice {
     kvs: *mut c_void,
     /// K23: the MLA gate.
     sgate: *mut c_void,
+    /// K24: BLAKE3 of the state's leaves.
+    kb3: *mut c_void,
     k3pdam_table: std::cell::RefCell<(Buf, usize)>,
     k18: *mut c_void,
     k19: *mut c_void,
@@ -1228,6 +1245,7 @@ impl CudaDevice {
         let k3pdas = cu.function(m, "k3q_k3pda_sel")?;
         let kvs = cu.function(m, "k3q_kv_store")?;
         let sgate = cu.function(m, "k3q_sig_gate")?;
+        let kb3 = cu.function(m, "k3q_blake3_leaves")?;
         let k18 = cu.function(m, "k3q_k18_mla_core")?;
         let k19 = cu.function(m, "k3q_k19_dsa_scores")?;
         let k5 = cu.function(m, "k3q_k5_moe_middle")?;
@@ -1256,7 +1274,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, kb3, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1420,6 +1438,15 @@ impl Device for CudaDevice {
     fn cache_row_store(&self, dots: Buf, grids: Buf, kv_lora: usize, dr: usize, out_c: Buf, out_wide: Buf, out_rot: Buf, blocks: usize,
                        words: Buf) -> Option<Sites> {
         self.kv_store(dots, grids, 1, kv_lora, dr, MLA_CACHE_GRID, MLA_CACHE_GRID, out_c, out_rot, out_wide, blocks, words)
+    }
+    fn blake3_leaves(&self, prefix: Buf, prefix_host: &[u8], data: Buf, stride: usize, elems: usize, leaves: usize, out: Buf) {
+        // K3Q_B3_MAX_CHUNKS (128) chunks of 1 KiB a message at most; a block a message, a thread a chunk.
+        assert!(prefix_host.len() + 4 * elems <= 128 * 1024, "GPU backend: K24 hashes at most 128 KiB a message");
+        if leaves == 0 {
+            return;
+        }
+        let (mut pb, mut pl, mut db, mut st, mut el, mut ob) = (prefix, prefix_host.len() as i32, data, stride as i64, elems as i64, out);
+        ok(self.cu.launch(self.kb3, leaves as u32, 128, &mut [arg(&mut pb), arg(&mut pl), arg(&mut db), arg(&mut st), arg(&mut el), arg(&mut ob)]));
     }
     fn sync(&self) {
         ok(self.cu.sync())
@@ -2434,6 +2461,8 @@ pub struct GpuStats {
     /// MLA passes run on the device as ONE chain (`mla_front` + `mla_back`), and the score reads their selections made.
     pub mla_halves: Cell<u64>,
     pub mla_score_reads: Cell<u64>,
+    /// The state tree's leaves hashed on the device (K24).
+    pub leaf_hashes: Cell<u64>,
     /// DSA score sets on the device (K19), and the keys uploaded to their mirrors.
     pub dsa_calls: Cell<u64>,
     pub dsa_rows: Cell<u64>,
@@ -4538,6 +4567,11 @@ impl<D: Device> GpuBackend<D> {
     }
 
     /// An i16 array resident under `name` (the bytes uploaded on first use only).
+    /// Bytes resident under `name` (a tag a kernel reads).
+    fn resident_i16_bytes(&self, name: &str, data: &[u8]) -> Buf {
+        self.resident(name, 1, data.len(), || Resident { weights: self.upload(data), w_se: None, rows: 1, cols: data.len(), packed: false }).0
+    }
+
     fn resident_i16(&self, name: &str, data: &[i16]) -> Buf {
         self.resident(name, 1, data.len(), || Resident { weights: self.upload(bytes_of(data)), w_se: None, rows: 1, cols: data.len(), packed: false }).0
     }
@@ -5784,6 +5818,68 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             }
             self.stats.kda_syncs.set(self.stats.kda_syncs.get() + 1);
         }
+    }
+
+    fn kda_head_leaves(&self, layers: &[(usize, &KdaLayerState)]) -> Option<Vec<[u8; 32]>> {
+        // Each layer's heads hashed where its state is (the slots' owner only), into ONE buffer; one sync, one read.
+        let rec = self.kda_rec.borrow();
+        let states = self.kda_state.borrow();
+        let mut runs: Vec<(Buf, usize, usize)> = Vec::with_capacity(layers.len());
+        for &(layer, state) in layers {
+            if !state.on_device() || rec.get(&layer).copied() != Some(state.device_record()) {
+                return None;
+            }
+            let &(buf, n) = states.get(&layer)?;
+            let per = state.head_dim * state.head_dim;
+            if state.heads == 0 || n != state.heads * per || kanonic_tags::TREE_LEAF.len() + 4 * per > 128 * 1024 {
+                return None;
+            }
+            runs.push((buf, state.heads, per));
+        }
+        drop((rec, states));
+        let total: usize = runs.iter().map(|r| r.1).sum();
+        let prefix = self.resident_i16_bytes("#tree_leaf_tag", kanonic_tags::TREE_LEAF);
+        let out = {
+            let mut s = self.mla_h.borrow_mut();
+            s[2].get(&self.dev, &self.retired, 32 * total.max(1))
+        };
+        {
+            let _t = span("gpu.kernel");
+            let mut at = 0usize;
+            for &(buf, heads, per) in &runs {
+                self.dev.blake3_leaves(prefix, kanonic_tags::TREE_LEAF, buf, per, per, heads, out + (32 * at) as Buf);
+                at += heads;
+            }
+            self.dev.sync();
+        }
+        let rd = {
+            let _t = span("gpu.read");
+            self.dev.read(out, 32 * total)
+        };
+        self.stats.leaf_hashes.set(self.stats.leaf_hashes.get() + total as u64);
+        Some(rd.chunks(32).map(|c| c.try_into().expect("32 bytes a digest")).collect())
+    }
+
+    fn sync_kda_windows(&self, layer: usize, state: &mut KdaLayerState) {
+        // The conv half of `sync_kda_state` alone: the windows come back, the state's S stays on the device.
+        if !state.conv_on_device() {
+            return;
+        }
+        let held = self.kda_rec.borrow().get(&layer).copied();
+        assert!(held == Some(state.device_record()), "GPU backend: layer {layer}'s conv windows on the device were overwritten by another state");
+        let (win, wb, ring, d) = *self.kwin.borrow().get(&layer).expect("device-held conv windows have their buffers");
+        let (vals, bases): (Vec<i32>, Vec<i32>) = {
+            let _t = span("gpu.read");
+            (vec_of(&self.dev.read(win, 36 * d)), vec_of(&self.dev.read(wb, 36)))
+        };
+        state.set_conv_on_device(false);
+        for p in 0..3 {
+            for i in 0..3 {
+                let sl = p * 3 + (ring + i) % 3;
+                state.conv_mut()[p][i] = Af1 { vals: vals[sl * d..(sl + 1) * d].to_vec(), e: bases[sl] };
+            }
+        }
+        self.stats.kda_syncs.set(self.stats.kda_syncs.get() + 1);
     }
 
     fn device_states(&self) -> usize {

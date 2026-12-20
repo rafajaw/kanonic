@@ -359,6 +359,43 @@ fn posts_bytes(posts: &str) -> Vec<(String, Vec<u8>)> {
     v
 }
 
+/// **A commit every token on the device**: at `--state-commit-interval 1` a token claim on the host
+/// device is the CPU's posts byte for byte, with the KDA heads hashed where the states are at its commits
+/// (`STATE LEAVES:`), the states left on the device and only the windows brought back. The commits where the rebuilt-root
+/// check is due (the last one at least; every second one with `--check-every 2`, the chunked prompt's included) sync the
+/// state and hash it on the host, as before.
+#[test]
+fn a_claim_committing_every_token_hashes_its_heads_on_the_device_and_is_the_cpus() {
+    let dir = fresh("k1-device");
+    let (prompt, generate) = (INPUT.to_string(), DRAWN.to_string());
+    let (cpu_posts, dev_posts) = (format!("{dir}/cpu"), format!("{dir}/dev"));
+    let base = |posts: &str| -> Vec<String> {
+        ["claim", "--prompt", &prompt, "--generate", &generate, "--temp", "1.0", "--top-p", "0.9", "--state-commit-interval", "1", "--posts", posts]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let cpu_args = base(&cpu_posts);
+    let (rc, out, err) = kanonic(&cpu_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc, 0, "the premise: the CPU's claim is published: {out}{err}");
+    let mut dev_args = base(&dev_posts);
+    dev_args.extend(["--gpu".to_string(), "host".to_string()]);
+    let (rc, out, err) = kanonic(&dev_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc, 0, "the device's claim is published: {out}{err}");
+    assert_eq!(posts_bytes(&dev_posts), posts_bytes(&cpu_posts), "the device's claim at K = 1 is not the CPU's posts");
+    // With the rebuilt-root check every 2 positions (inside the chunked prompt too), the commits alternate: the heads
+    // hashed on the device, then the state synced and checked on the host, then re-uploaded; still the CPU's posts.
+    let checked = format!("{dir}/dev-check2");
+    let mut check_args = base(&checked);
+    check_args.extend(["--gpu".to_string(), "host".to_string(), "--check-every".to_string(), "2".to_string()]);
+    let (rc2, out2, err2) = kanonic(&check_args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc2, 0, "the device's claim checked every 2 positions is published: {out2}{err2}");
+    assert_eq!(posts_bytes(&checked), posts_bytes(&cpu_posts), "the device's claim checked every 2 positions is not the CPU's posts");
+    let leaves = line(&err, "STATE LEAVES: ");
+    let hashed: u64 = leaves.trim_start_matches("STATE LEAVES: ").split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    assert!(hashed > 0, "the premise: the heads were hashed on the device at the commits ({leaves} | {})", err.lines().filter(|l| l.starts_with("GPU ") || l.starts_with("MLA") || l.starts_with("CHUNKED")).collect::<Vec<_>>().join(" | "));
+}
+
 /// **The products sharded by rows over cards** (`--gpu-shard N`): on N host devices (2, 3 and 8)
 /// a token claim is the CPU's posts byte for byte, and the check and the replay print the CPU's verdicts on an honest
 /// claim and a seeded one. Each run reports ONE device line (the home card), with work done; the flag's edges are

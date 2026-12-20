@@ -792,6 +792,133 @@ extern "C" __global__ void k3q_k6p_kda_heads(int32_t *st, int dk, int dv, const 
     }
 }
 
+// K24: BLAKE3 (the hash mode: no key, a 32-byte digest) of `leaves` messages, a block a message (the state's
+// leaves on the card). Message m is `prefix` (plen bytes: a tag) followed by `elems` int32 values LE read in
+// place at data + m·stride (elements); its digest's 8 words (LE) at out + 8m. Each thread takes the 1 KiB chunks t,
+// t + blockDim, …: its blocks' compressions (CHUNK_START on the first, CHUNK_END on the last, the chunk's index the
+// counter); the chaining values in shared memory (at most K3Q_B3_MAX_CHUNKS a message, the caller's bound); thread 0
+// merges them in the reference's order (a chunk's CV merged with the stack while its count's low bit is 0, then the
+// stack folded right to left), PARENT on each merge and ROOT on the last compression: the single chunk's last block when
+// the message is one chunk. A message of 0 bytes is one empty block (CHUNK_START | CHUNK_END | ROOT).
+#define K3Q_B3_MAX_CHUNKS 128
+#define K3Q_B3_CHUNK_START 1u
+#define K3Q_B3_CHUNK_END 2u
+#define K3Q_B3_PARENT 4u
+#define K3Q_B3_ROOT 8u
+/* BLAKE3's IV (SHA-256's), word i. */
+static __device__ uint32_t k3q_b3_iv(int i) {
+    const uint32_t iv[8] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
+    return iv[i];
+}
+static __device__ uint32_t k3q_b3_rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static __device__ void k3q_b3_g(uint32_t *s, int a, int b, int c, int d, uint32_t mx, uint32_t my) {
+    s[a] = s[a] + s[b] + mx;
+    s[d] = k3q_b3_rotr(s[d] ^ s[a], 16);
+    s[c] = s[c] + s[d];
+    s[b] = k3q_b3_rotr(s[b] ^ s[c], 12);
+    s[a] = s[a] + s[b] + my;
+    s[d] = k3q_b3_rotr(s[d] ^ s[a], 8);
+    s[c] = s[c] + s[d];
+    s[b] = k3q_b3_rotr(s[b] ^ s[c], 7);
+}
+/* The compression function: `cv` (8 words) and a 64-byte block (`m`, 16 words), the 64-bit counter, the block's length
+ * and the flags; the first 8 output words (a chaining value, or the root's digest) into `out`. */
+static __device__ void k3q_b3_compress(const uint32_t *cv, const uint32_t *m, uint64_t counter, uint32_t blen, uint32_t flags,
+                                       uint32_t *out) {
+    const int perm[16] = {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+    uint32_t s[16], w[16], t[16];
+    for (int i = 0; i < 8; i++) s[i] = cv[i];
+    for (int i = 0; i < 4; i++) s[8 + i] = k3q_b3_iv(i);
+    s[12] = (uint32_t)counter;
+    s[13] = (uint32_t)(counter >> 32);
+    s[14] = blen;
+    s[15] = flags;
+    for (int i = 0; i < 16; i++) w[i] = m[i];
+    for (int r = 0; r < 7; r++) {
+        k3q_b3_g(s, 0, 4, 8, 12, w[0], w[1]);
+        k3q_b3_g(s, 1, 5, 9, 13, w[2], w[3]);
+        k3q_b3_g(s, 2, 6, 10, 14, w[4], w[5]);
+        k3q_b3_g(s, 3, 7, 11, 15, w[6], w[7]);
+        k3q_b3_g(s, 0, 5, 10, 15, w[8], w[9]);
+        k3q_b3_g(s, 1, 6, 11, 12, w[10], w[11]);
+        k3q_b3_g(s, 2, 7, 8, 13, w[12], w[13]);
+        k3q_b3_g(s, 3, 4, 9, 14, w[14], w[15]);
+        for (int i = 0; i < 16; i++) t[i] = w[perm[i]];
+        for (int i = 0; i < 16; i++) w[i] = t[i];
+    }
+    for (int i = 0; i < 8; i++) out[i] = s[i] ^ s[i + 8];
+}
+/* Byte `i` of message m: the prefix, then the values' little-endian bytes. */
+static __device__ uint32_t k3q_b3_byte(const uint8_t *prefix, int plen, const uint8_t *vals, size_t i) {
+    return i < (size_t)plen ? prefix[i] : vals[i - (size_t)plen];
+}
+extern "C" __global__ void k3q_blake3_leaves(const uint8_t *prefix, int plen, const int32_t *data, long long stride, long long elems,
+                                             uint32_t *out) {
+    __shared__ uint32_t cvs[K3Q_B3_MAX_CHUNKS * 8];
+    int t = threadIdx.x;
+    const uint8_t *vals = (const uint8_t *)(data + (size_t)blockIdx.x * (size_t)stride);
+    size_t len = (size_t)plen + 4 * (size_t)elems;
+    unsigned chunks = len == 0 ? 1u : (unsigned)((len + 1023) / 1024);
+    if (chunks == 0 || chunks > K3Q_B3_MAX_CHUNKS) return;   // past the caller's bound (it asserts it): nothing written
+    for (unsigned c = t; c < chunks; c += blockDim.x) {
+        size_t start = (size_t)c * 1024, clen = len - start < 1024 ? len - start : 1024;
+        int blocks = clen == 0 ? 1 : (int)((clen + 63) / 64);
+        uint32_t cv[8], m[16];
+        for (int i = 0; i < 8; i++) cv[i] = k3q_b3_iv(i);
+        for (int b = 0; b < blocks; b++) {
+            size_t b0 = start + 64 * (size_t)b, blen = clen - 64 * (size_t)b < 64 ? clen - 64 * (size_t)b : 64;
+            for (int i = 0; i < 16; i++) {
+                uint32_t wv = 0;
+                for (int k = 0; k < 4; k++) {
+                    size_t at = 4 * (size_t)i + (size_t)k;
+                    if (at < blen) wv |= k3q_b3_byte(prefix, plen, vals, b0 + at) << (8 * k);
+                }
+                m[i] = wv;
+            }
+            uint32_t flags = (b == 0 ? K3Q_B3_CHUNK_START : 0u) | (b == blocks - 1 ? K3Q_B3_CHUNK_END : 0u) |
+                             (chunks == 1u && b == blocks - 1 ? K3Q_B3_ROOT : 0u);
+            k3q_b3_compress(cv, m, (uint64_t)c, (uint32_t)blen, flags, cv);
+        }
+        for (int i = 0; i < 8; i++) cvs[8 * c + i] = cv[i];
+    }
+    __syncthreads();
+    if (t != 0) return;
+    uint32_t *o = out + 8 * (size_t)blockIdx.x;
+    if (chunks == 1) {
+        for (int i = 0; i < 8; i++) o[i] = cvs[i];
+        return;
+    }
+    // The reference's stack of subtree CVs (at most log2(chunks) + 1 deep).
+    uint32_t stack[9][8], m[16], iv[8];
+    for (int i = 0; i < 8; i++) iv[i] = k3q_b3_iv(i);
+    int depth = 0;
+    for (unsigned c = 0; c + 1 < chunks; c++) {
+        uint32_t cv[8];
+        for (int i = 0; i < 8; i++) cv[i] = cvs[8 * c + i];
+        for (uint64_t total = (uint64_t)c + 1; (total & 1) == 0; total >>= 1) {
+            depth--;
+            for (int i = 0; i < 8; i++) {
+                m[i] = stack[depth][i];
+                m[8 + i] = cv[i];
+            }
+            k3q_b3_compress(iv, m, 0, 64, K3Q_B3_PARENT, cv);
+        }
+        for (int i = 0; i < 8; i++) stack[depth][i] = cv[i];
+        depth++;
+    }
+    uint32_t cv[8];
+    unsigned last = (chunks - 1u) % K3Q_B3_MAX_CHUNKS;   // chunks is 2..K3Q_B3_MAX_CHUNKS here: the bound, stated
+    for (int i = 0; i < 8; i++) cv[i] = cvs[8 * last + i];
+    for (int d = depth - 1; d >= 0; d--) {
+        for (int i = 0; i < 8; i++) {
+            m[i] = stack[d][i];
+            m[8 + i] = cv[i];
+        }
+        k3q_b3_compress(iv, m, 0, 64, K3Q_B3_PARENT | (d == 0 ? K3Q_B3_ROOT : 0u), cv);
+    }
+    for (int i = 0; i < 8; i++) o[i] = cv[i];
+}
+
 // K3 and K3P: an MXFP4 matrix (cols a multiple of 32, at most 32·K3Q_MAX_BLOCKS) a WARP per row,
 // blockDim.x / 32 rows a block; its codes doubled (K3, one int8 a value) or packed as the checkpoint ships them (K3P,
 // two a byte). One body, `packed` choosing the block sum. Each lane takes the row's blocks lane, lane + 32, …, so a

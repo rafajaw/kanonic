@@ -565,6 +565,15 @@ pub trait MatmulBackend {
     /// Bring a device-held KDA state back into `state` and clear `on_device` (and also the conv
     /// windows and `conv_on_device`). A backend that never moved a state does nothing.
     fn sync_kda_state(&self, _layer: usize, _state: &mut crate::state::KdaLayerState) {}
+    /// The state tree's KDA head leaves (`value_leaf` of each head's `S` as i32 LE `[dk][dv]`, a 32-byte digest) of
+    /// `layers`, hashed where the device holds the states, in the order given then head order. `None`
+    /// (the default, or a layer not held by this device for its state): the caller syncs and hashes the host copy.
+    fn kda_head_leaves(&self, _layers: &[(usize, &crate::state::KdaLayerState)]) -> Option<Vec<[u8; 32]>> {
+        None
+    }
+    /// Bring a device-held KDA layer's conv windows back into `state` and clear `conv_on_device`, the state's `S` left
+    /// on the device. A backend that never moved them does nothing.
+    fn sync_kda_windows(&self, _layer: usize, _state: &mut crate::state::KdaLayerState) {}
     /// ONE WHOLE KDA + MoE layer of one token on a device: the pre-attention mix, the input
     /// norm, the KDA attention, the residual add, the post-attention mix and norm, the MoE, the residual add. Returns the
     /// layer's output (`p_out`), its post-attention residual (`mid`, B10) and every Site the host path records; the caller
@@ -2476,6 +2485,28 @@ impl Model {
 
     /// Bring every device-held KDA state in `st` back to the host (each then readable again). Panics if a
     /// state is on a device and this model has no backend to bring it back: that state cannot be trusted.
+    /// A commit's KDA side with the states left on the device: when the backend holds EVERY KDA layer's
+    /// state, the head leaves hashed there ([`MatmulBackend::kda_head_leaves`], layer then head order) and the conv windows
+    /// brought back alone (their leaves are hashed on the host). `None`: nothing moved, and the caller syncs the state.
+    pub fn commit_device_heads(&self, st: &mut crate::state::State) -> Option<Vec<[u8; 32]>> {
+        let b = self.backend()?;
+        let layers: Vec<(usize, &crate::state::KdaLayerState)> =
+            st.layers.iter().enumerate().filter_map(|(l, ls)| if let LayerState::Kda(k) = ls { Some((l, k)) } else { None }).collect();
+        if layers.is_empty() || !layers.iter().all(|(_, k)| k.on_device()) {
+            return None;
+        }
+        let heads = b.kda_head_leaves(&layers)?;
+        for (l, ls) in st.layers.iter_mut().enumerate() {
+            if let LayerState::Kda(k) = ls {
+                if k.conv_on_device() {
+                    b.sync_kda_windows(l, k);
+                    assert!(!k.conv_on_device(), "the backend did not bring layer {l}'s conv windows back");
+                }
+            }
+        }
+        Some(heads)
+    }
+
     pub fn sync_state(&self, st: &mut crate::state::State) {
         for (l, ls) in st.layers.iter_mut().enumerate() {
             if let LayerState::Kda(k) = ls {
