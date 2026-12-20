@@ -9,8 +9,9 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
 - **Inference, the claim, the dispute game and the verifier.** The game's state machine and the parties' moves are a
   library (`kanonic-api`); deadlines, bonds, payouts and who may submit belong to the system built on it, such as a
   chain.
-- **Next: request batching for throughput.** The engine runs one sequence at a time; across several cards
-  (`--gpu-devices N`) the cards take turns on it. Running several requests together keeps every card busy.
+- **Next: request batching for throughput.** The engine runs one sequence at a time: split by layers
+  (`--gpu-devices N`), the cards take turns on it; split by rows (`--gpu-shard N`), they share its products and card 0
+  runs the rest. Running several requests together keeps every card busy.
 
 ## How correctness is established
 
@@ -121,12 +122,13 @@ tie ([fidelity](fidelity.md)).
 
 ## The GPU engine
 
-`kanonic-gpu` computes K3.1 Pro's layers exactly, on one card or split by layers across several (`--gpu-devices N`);
-`kanonic claim`, `check-tokens`, `challenge` and `verify` take a device, `kanonic dispute` runs on the CPU. A claim
-posted through the engine is byte-identical to the CPU machine's, on the host device (whose "kernels" are the machine's
-own row functions, so it checks the engine's orchestration: the uploads, the windows, the batching, the split) and on
-cards ([results](results.md)). The C kernels are checked against the machine by an emulation of every kernel
-(`cargo test -p kanonic-gpu --test exact -- --ignored`, which needs a C compiler).
+`kanonic-gpu` computes K3.1 Pro's layers exactly, on one card or across several, the model split by layers
+(`--gpu-devices N`) or its products by rows (`--gpu-shard N`); `kanonic claim`, `check-tokens`, `challenge` and `verify`
+take a device, `kanonic dispute` runs on the CPU. A claim posted through the engine is byte-identical to the CPU
+machine's, on the host device (whose "kernels" are the machine's own row functions, so it checks the engine's
+orchestration: the uploads, the windows, the batching, the split) and on cards ([results](results.md)). The C kernels
+are checked against the machine by an emulation of every kernel (`cargo test -p kanonic-gpu --test exact -- --ignored`,
+which needs a C compiler).
 
 - **A card is qualified before it serves.** `--gpu <ptx>` takes `--gpu-test-vectors DIR`: the nine test vector sets
   the tree holds under `k3q/gpu-test-vectors/` (`<set>_vectors.bin`: exact, af1b, norm, dense, kprep, mix, moe, mla,

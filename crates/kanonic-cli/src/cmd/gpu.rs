@@ -55,21 +55,46 @@ pub(crate) fn open_card_at(a: &BTreeMap<String, String>, ptx: &str, ordinal: i32
 /// commands that run the whole model (`claim`, `check-tokens`, `challenge`); 1 when absent.
 pub(crate) const DEVICES_FLAG: &str = "gpu-devices";
 
+/// `--gpu-shard N`: the cards `--gpu` splits the products over, by rows: every dense product but the router's, and
+/// the routed experts (`kanonic_gpu::backend::GpuBackend::with_shards`). Card 0, the home card, runs everything else
+/// and gathers the exact dots. Read by the commands that run the whole model; 1 when absent; not with `--gpu-devices`
+/// or `--gpu-expert-budget-mb`.
+pub(crate) const SHARD_FLAG: &str = "gpu-shard";
+
 /// The count `--gpu-devices` gives (1 when absent); a count that is not 1 or more, or the flag without `--gpu`, stops
 /// the command (exit 2).
 fn get_device_count(a: &BTreeMap<String, String>, tool: &str) -> usize {
-    let Some(v) = a.get(DEVICES_FLAG) else { return 1 };
+    get_card_count(a, tool, DEVICES_FLAG)
+}
+
+/// The count of cards a flag (`--gpu-devices`, `--gpu-shard`) gives: 1 when absent; not 1 or more, or the flag without
+/// `--gpu`, stops the command (exit 2).
+fn get_card_count(a: &BTreeMap<String, String>, tool: &str, flag: &str) -> usize {
+    let Some(v) = a.get(flag) else { return 1 };
     if !a.contains_key("gpu") {
-        eprintln!("{tool}: --{DEVICES_FLAG} needs --gpu (the devices it names)");
+        eprintln!("{tool}: --{flag} needs --gpu (the devices it names)");
         std::process::exit(2);
     }
     match v.parse::<usize>() {
         Ok(n) if n >= 1 => n,
         _ => {
-            eprintln!("{tool}: --{DEVICES_FLAG} `{v}` is not a count of devices (1 or more)");
+            eprintln!("{tool}: --{flag} `{v}` is not a count of devices (1 or more)");
             std::process::exit(2)
         }
     }
+}
+
+/// One backend sharded over cards: `home` (card 0) with `extra` (cards 1 … N−1) splitting the FFN products by rows; one
+/// device line, the home card's. `Err` when the cards' copies fail their self-test (this machine failed).
+fn assemble_sharded<D: kanonic_gpu::backend::Device + 'static>(
+    home: kanonic_gpu::backend::GpuBackend<D>,
+    extra: Vec<D>,
+) -> Result<(Box<dyn kanonic_machine::model::MatmulBackend>, Device), String> {
+    let n = extra.len() + 1;
+    let name = home.device_name();
+    let b = home.with_shards(extra)?;
+    let d = Device { devices: vec![(format!("{name} (the home card of {n}, the FFN products split by rows)"), b.stats())] };
+    Ok((Box::new(b), d))
 }
 
 /// One backend for the machine over `cards`: the card itself when there is one, the layer split over `layers` layers
@@ -106,9 +131,35 @@ pub(crate) fn build_backend(
     layers: usize,
     tool: &str,
 ) -> Option<Result<(Box<dyn kanonic_machine::model::MatmulBackend>, Device), String>> {
-    // The count first: `--gpu-devices` without `--gpu` is refused, not ignored.
+    // The counts first: `--gpu-devices` or `--gpu-shard` without `--gpu` is refused, not ignored.
     let n = get_device_count(a, tool);
+    let s = get_card_count(a, tool, SHARD_FLAG);
+    if s > 1 && a.contains_key(DEVICES_FLAG) {
+        eprintln!("{tool}: --{SHARD_FLAG} and --{DEVICES_FLAG} split the model two ways: give one");
+        std::process::exit(2);
+    }
+    if s > 1 && a.contains_key("gpu-expert-budget-mb") {
+        eprintln!("{tool}: --{SHARD_FLAG} and --gpu-expert-budget-mb do not go together: give one");
+        std::process::exit(2);
+    }
     let gpu = a.get("gpu")?;
+    if s > 1 {
+        return Some(if gpu == "host" {
+            let home = kanonic_gpu::backend::GpuBackend::build(host_device(), gpu_options(a, tool));
+            assemble_sharded(home, (1..s).map(|_| host_device()).collect())
+        } else {
+            let mut cards = Vec::with_capacity(s);
+            for i in 0..s {
+                match open_card_at(a, gpu, i as i32) {
+                    Ok(dev) => cards.push(dev),
+                    Err(e) => return Some(Err(format!("device {i}: {e}"))),
+                }
+            }
+            let extra = cards.split_off(1);
+            let home = kanonic_gpu::backend::GpuBackend::build(cards.pop().expect("card 0"), gpu_options(a, tool));
+            assemble_sharded(home, extra)
+        });
+    }
     if n > layers {
         eprintln!("{tool}: --{DEVICES_FLAG} {n}: the model has {layers} layers (each device holds at least one)");
         std::process::exit(2);
@@ -206,6 +257,9 @@ pub(crate) fn report_levers(st: &kanonic_gpu::backend::GpuStats) {
     }
     if st.bf16_stored.get() > 0 {
         eprintln!("BF16 STORED: {} products AF1-stored on the device where they were computed", st.bf16_stored.get());
+    }
+    if st.shard_products.get() > 0 || st.shard_expert_batches.get() > 0 {
+        eprintln!("SHARDED: {} dense products and {} routed expert batches split by rows over the cards", st.shard_products.get(), st.shard_expert_batches.get());
     }
 }
 

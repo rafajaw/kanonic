@@ -960,16 +960,19 @@ extern "C" __global__ void k3q_k3pda_many(const struct k3q_k3pda_item *items, in
 // resident tensor's codes, scale exponents and form at table[3·(3e + m)], [+1] and [+2] (nonzero: packed codes on
 // the activation's planes, K3PDA's form; zero: doubled codes on the activation itself, K3A's).
 // - Batch 1 (`which` 0): items 2s (w1) and 2s + 1 (w3) of slot s < k, `rows` rows of `cols` over the latent (its
-//   planes `planes0`, its values `ahat0`) and scales `xse0`, into dots0 / eacc0 (w1) and dots1 / eacc1 (w3) at s·rows.
+//   planes `planes0`, its values `ahat0`) and scales `xse0`, into dots0 / eacc0 (w1) and dots1 / eacc1 (w3) at
+//   s·opitch.
 // - Batch 2 (`which` 1): item s (w2) over its own activation (planes at planes0 + s·3·(cols/4) words, values at
-//   ahat0 + s·cols) and scales (xse0 + s·(cols/32)), into dots0 / eacc0 at s·rows.
+//   ahat0 + s·cols) and scales (xse0 + s·(cols/32)), into dots0 / eacc0 at s·opitch.
+// `opitch` is `rows` for a whole matrix; for a card of a sharded backend, whose table holds its row slices, it is the
+// whole matrix's rows when the outputs are the home card's vectors (the slice at their start).
 // Every item has `rows` rows, so block b serves item b / bpi, its block b % bpi (bpi = ⌈rows / rows a block⌉): the
 // block K3PDAM's search would find for the same items in this order. An id outside [0, n_experts) sets *errs and its
 // blocks do nothing.
 extern "C" __global__ void k3q_k3pda_sel(const unsigned long long *table, const int32_t *sel, int k, int n_experts, int which,
-                                         int rows, int cols, const uint32_t *planes0, const int32_t *ahat0, const int16_t *xse0,
-                                         long long *dots0, int32_t *eacc0, long long *dots1, int32_t *eacc1, unsigned *spread,
-                                         unsigned long long *hits, int *errs) {
+                                         int rows, int cols, int opitch, const uint32_t *planes0, const int32_t *ahat0,
+                                         const int16_t *xse0, long long *dots0, int32_t *eacc0, long long *dots1, int32_t *eacc1,
+                                         unsigned *spread, unsigned long long *hits, int *errs) {
     int per = (int)(blockDim.x / K3Q_WARP);
     int bpi = (rows + per - 1) / per;
     int item = (int)blockIdx.x / bpi, lb = (int)blockIdx.x % bpi;
@@ -985,8 +988,8 @@ extern "C" __global__ void k3q_k3pda_sel(const unsigned long long *table, const 
     const uint32_t *pl = !packed ? 0 : which ? planes0 + (size_t)s * 3 * (size_t)(cols / 4) : planes0;
     const int32_t *ah = packed ? 0 : which ? ahat0 + (size_t)s * (size_t)cols : ahat0;
     const int16_t *xs = which ? xse0 + (size_t)s * (size_t)(cols / 32) : xse0;
-    long long *d = (m == 1 ? dots1 : dots0) + (size_t)s * (size_t)rows;
-    int32_t *ea = (m == 1 ? eacc1 : eacc0) + (size_t)s * (size_t)rows;
+    long long *d = (m == 1 ? dots1 : dots0) + (size_t)s * (size_t)opitch;
+    int32_t *ea = (m == 1 ? eacc1 : eacc0) + (size_t)s * (size_t)opitch;
     k3q_k3_body((const void *)(uintptr_t)te[0], packed, (const int16_t *)(uintptr_t)te[1], ah, xs, rows, cols, d, ea, spread,
                 hits, pl, lb);
 }

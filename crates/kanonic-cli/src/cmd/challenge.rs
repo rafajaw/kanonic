@@ -43,7 +43,7 @@ pub(crate) fn args() -> BTreeMap<String, String> {
 pub fn main() {
     let a = args();
     // An unread flag is REFUSED. The machine is named by --model, --commitment and --model-root (no default).
-    kanonic_dispute::honest::refuse_unknown_flags(&a, &[&["accepted-starts", "expect-request", "gpu", "gpu-devices", "gpu-test-vectors", "posts", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(), "kanonic challenge");
+    kanonic_dispute::honest::refuse_unknown_flags(&a, &[&["accepted-starts", "expect-request", "gpu", "gpu-devices", "gpu-shard", "gpu-test-vectors", "posts", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(), "kanonic challenge");
     crate::apply_run_flags(&a, "kanonic challenge");
     super::gpu::refuse_vectors_without_a_ptx(&a, "kanonic challenge");
     super::gpu::require_vectors_with_a_ptx(&a, "kanonic challenge");

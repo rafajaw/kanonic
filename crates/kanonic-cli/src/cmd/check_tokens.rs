@@ -65,7 +65,7 @@ pub fn main() {
     let a = crate::parse_flags(1);
     kanonic_dispute::honest::refuse_unknown_flags(
         &a,
-        &[&["accepted-starts", "chunk", "expect-request", "gpu", "gpu-devices", "gpu-test-vectors", "output-tokens", "posts", "sites-digest", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(),
+        &[&["accepted-starts", "chunk", "expect-request", "gpu", "gpu-devices", "gpu-shard", "gpu-test-vectors", "output-tokens", "posts", "sites-digest", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(),
         TOOL,
     );
     crate::apply_run_flags(&a, TOOL);

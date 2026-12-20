@@ -16,7 +16,7 @@
 
 #include "k3q_exact.h"
 
-void emu_k3pda_sel(const uint64_t *table, const int32_t *sel, int k, int n_experts, int which, int rows, int cols,
+void emu_k3pda_sel(const uint64_t *table, const int32_t *sel, int k, int n_experts, int which, int rows, int cols, int opitch,
                    const uint32_t *planes, const int32_t *ahat, const int16_t *xse, int64_t *d0, int32_t *e0, int64_t *d1,
                    int32_t *e1, uint32_t *spread, uint64_t *hits, int *errs);
 void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes);
@@ -107,8 +107,8 @@ int main(void) {
             uint32_t sp = 0;
             uint64_t hi = 0;
             int errs = 0, errs2 = 0;
-            emu_k3pda_sel(table, sel, K, NE, 0, rows, cols, lpl, lat, lxse, d0, e0, d1, e1, &sp, &hi, &errs);
-            emu_k3pda_sel(table, sel, K, NE, 1, rows2, cols2, apl, act, axse, d2, e2, d2, e2, &sp, &hi, &errs2);
+            emu_k3pda_sel(table, sel, K, NE, 0, rows, cols, rows, lpl, lat, lxse, d0, e0, d1, e1, &sp, &hi, &errs);
+            emu_k3pda_sel(table, sel, K, NE, 1, rows2, cols2, rows2, apl, act, axse, d2, e2, d2, e2, &sp, &hi, &errs2);
             for (int s = 0; s < K; s++) {
                 int e = sel[s];
                 if (e < 0 || e >= NE) {

@@ -56,7 +56,7 @@ option ([a decision claim](#a-decision-claim)).
 | **Decisions** | the model chooses among 2 to 8 options from one read of the input and posts the probability of each; nothing is generated ([spec §8.8](spec/K3Q-SPEC.md#88-the-decision-claim)) |
 | **The whole model** | the published checkpoint, byte for byte; a falsified weight convicted through the game on all 93 layers ([results](docs/results.md)) |
 | **Small proofs** | a third party re-checks a ruling in seconds, holding one piece of the model ([protocol](docs/protocol.md)) |
-| **CPU or GPUs** | the same posts on a CPU, on one GPU, or with the model split by layers across several (`--gpu-devices N`) ([cli](docs/cli.md)) |
+| **CPU or GPUs** | the same posts on a CPU, on one GPU, or across several: the model split by layers (`--gpu-devices N`) or its products by rows (`--gpu-shard N`) ([cli](docs/cli.md)) |
 | **Proved in Lean** | the foundations, formally: 648 theorems over 65 modules, no `sorry`, no added axiom ([what is proved](#proved-not-just-tested)) |
 | **Tested** | 430 tests; conformance vectors from independent reference implementations, read by the Rust machine and by the Lean definitions alike |
 
@@ -153,8 +153,8 @@ Run everything from the repository root.
 The weights are not in this repository. Fetch them from their publisher (revision `d9e99b0`, about 1.56 TB), and
 compute the model root you will trust with `kanonic model-root DIR`. A GPU is opened with `--gpu FILE.ptx
 --gpu-test-vectors DIR` and qualified on known answers before it serves; `--gpu-devices N` splits the model by layers
-across N cards ([`docs/cli.md`](docs/cli.md)). The few tests that need one of the model's files are opt-in: they read
-it from a path you give and refuse it unless its hash is the pinned one.
+across N cards, and `--gpu-shard N` its products by rows ([`docs/cli.md`](docs/cli.md)). The few tests that need one
+of the model's files are opt-in: they read it from a path you give and refuse it unless its hash is the pinned one.
 
 **The model's license.** Kimi K3.1 Pro is released by Moonshot AI under its own license: MIT plus conditions for large
 commercial deployments. Running it through this code binds you to that license. As read at revision `d9e99b0`:
@@ -234,7 +234,7 @@ replays, a forged score is convicted through the game and by its transcript, and
 | `crates/kanonic-tags` | the protocol's domain tags, one registry |
 | `crates/kanonic-dispute` | the request, the posts, the state tree, the trace, the layout of a trench's tree, the game, its rules, the parties' moves and the transcript |
 | `crates/kanonic-api` | what an embedder calls: the checks, the game and the parties' moves |
-| `crates/kanonic-gpu` | the exact GPU engine, on one card or split by layers across several |
+| `crates/kanonic-gpu` | the exact GPU engine, on one card or across several (the model split by layers, or its products by rows) |
 | `crates/kanonic-cli` | the `kanonic` binary: `claim`, `challenge`, `check-tokens`, `dispute`, `verify`, and the machine's tools |
 | `crates/kanonic-tokenizer` | the client's tokenizer for K3.1 Pro: text to ids and back, with no regex engine |
 | `spec/` | the spec, the tables and the twelve conformance vector files, all bound by the spec root (the demo input `tokens1000.json` is not) |

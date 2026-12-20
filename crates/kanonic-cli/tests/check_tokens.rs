@@ -359,6 +359,66 @@ fn posts_bytes(posts: &str) -> Vec<(String, Vec<u8>)> {
     v
 }
 
+/// **The products sharded by rows over cards** (`--gpu-shard N`): on N host devices (2, 3 and 8)
+/// a token claim is the CPU's posts byte for byte, and the check and the replay print the CPU's verdicts on an honest
+/// claim and a seeded one. Each run reports ONE device line (the home card), with work done; the flag's edges are
+/// refused (no `--gpu`, 0, together with `--gpu-devices` or with `--gpu-expert-budget-mb`). Where a product's rows are
+/// computed changes no byte: every dot is the machine's integer sum.
+#[test]
+fn the_cards_sharded_by_rows_give_the_cpus_bytes_and_verdicts() {
+    let dir = fresh("shards");
+    let honest = claim(&dir, "honest", None);
+    let token = claim(&dir, "token", Some("token:6"));
+    let (prompt, generate) = (INPUT.to_string(), DRAWN.to_string());
+    let mut bad = Vec::new();
+    for n in ["2", "3", "8"] {
+        let dev = ["--gpu", "host", "--gpu-shard", n];
+        let sharded = format!("{dir}/honest-sharded-{n}");
+        let mut args = vec!["claim", "--prompt", &prompt, "--generate", &generate, "--temp", "1.0", "--top-p", "0.9", "--state-commit-interval", "4", "--posts", &sharded];
+        args.extend(dev);
+        let (rc, _, err) = kanonic(&args);
+        let counts = every_device_counts(&err);
+        if rc != 0 || posts_bytes(&sharded) != posts_bytes(&honest) {
+            bad.push(format!("N = {n}: the token claim (exit {rc}) is not the CPU's posts | {}", err.lines().last().unwrap_or("")));
+        }
+        if counts.len() != 1 || counts.iter().any(|c| !did_work(c)) {
+            bad.push(format!("N = {n}: the claim's device lines {counts:?}: want 1 (the home card), with work and nothing declined"));
+        }
+        // The premise: the products ran split over the cards, the dense ones and the routed experts both.
+        let sharded: Vec<u64> = line(&err, "SHARDED: ").split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        if sharded.len() != 2 || sharded.iter().any(|&x| x == 0) {
+            bad.push(format!("N = {n}: the claim's SHARDED line {sharded:?}: want dense products and expert batches split over the cards"));
+        }
+        for (tool, posts, prefix, want_rc) in [
+            ("check-tokens", &honest, "TOKENS", 0),
+            ("check-tokens", &token, "TOKEN MISMATCH", 1),
+            ("challenge", &honest, "NO DIVERGENCE", 0),
+            ("challenge", &token, "DIVERGENCE", 1),
+        ] {
+            let cpu = kanonic(&[tool, "--posts", posts]);
+            let mut args = vec![tool, "--posts", posts.as_str()];
+            args.extend(dev);
+            let on = kanonic(&args);
+            let (a, b) = (line(&cpu.1, prefix), line(&on.1, prefix));
+            if cpu.0 != want_rc || on.0 != want_rc || a != b {
+                bad.push(format!("N = {n}: {tool} {posts}: CPU exit {} `{a}`, sharded exit {} `{b}` | {}", cpu.0, on.0, on.2.lines().last().unwrap_or("")));
+            }
+        }
+    }
+    for (args, want) in [
+        (vec!["check-tokens", "--posts", honest.as_str(), "--gpu-shard", "2"], "needs --gpu"),
+        (vec!["check-tokens", "--posts", honest.as_str(), "--gpu", "host", "--gpu-shard", "0"], "is not a count of devices"),
+        (vec!["check-tokens", "--posts", honest.as_str(), "--gpu", "host", "--gpu-shard", "2", "--gpu-devices", "2"], "split the model two ways"),
+        (vec!["check-tokens", "--posts", honest.as_str(), "--gpu", "host", "--gpu-shard", "2", "--gpu-expert-budget-mb", "64"], "do not go together"),
+    ] {
+        let (rc, out, err) = kanonic(&args);
+        if rc != 2 || !err.contains(want) {
+            bad.push(format!("{args:?}: exit {rc}, want 2 and `{want}` | {out}{err}"));
+        }
+    }
+    assert!(bad.is_empty(), "the sharded runs:\n{}", bad.join("\n"));
+}
+
 /// **The engine across several devices** (`--gpu-devices N`, split by layers): on N
 /// host devices (the fixture has 8 layers: N = 2, N = 3 uneven, N = 8 one layer a device) a token claim and a decision
 /// claim are the CPU's posts byte for byte; the check and the replay print the CPU's verdicts on an honest claim and a

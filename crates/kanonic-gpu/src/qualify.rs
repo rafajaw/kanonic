@@ -529,7 +529,7 @@ fn k3_record<D: Device>(r: &Run<D>, i: usize, v: &K3) -> Result<(u32, u64), Stri
         for which in [0usize, 1] {
             let (d0, e0, d1, e1) = (r.zeros(8 * v.rows), r.zeros(4 * v.rows), r.zeros(8 * v.rows), r.zeros(4 * v.rows));
             let (sp, h, er) = (r.zeros(8), r.zeros(8), r.zeros(8));
-            r.dev.k3pda_sel(table, sel, 1, 1, which, v.rows, v.cols, lpl, ah, xs, [d0, d1], [e0, e1], sp, h, er);
+            r.dev.k3pda_sel(table, sel, 1, 1, which, v.rows, v.cols, v.rows, lpl, ah, xs, [d0, d1], [e0, e1], sp, h, er);
             r.dev.sync();
             let outs: &[(Buf, Buf)] = if which == 0 { &[(d0, e0), (d1, e1)] } else { &[(d0, e0)] };
             for &(d, e) in outs {

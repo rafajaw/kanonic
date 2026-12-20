@@ -64,8 +64,41 @@ pub(crate) struct Memcpy2d {
     height: usize,
 }
 
+/// `CUDA_MEMCPY3D_PEER`: a 2-D (Depth 1) copy between two contexts' device memory (`cuMemcpy3DPeer`).
+#[repr(C)]
+pub(crate) struct Memcpy3dPeer {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_z: usize,
+    src_lod: usize,
+    src_memory_type: u32,
+    src_host: *const c_void,
+    src_device: DevPtr,
+    src_array: *mut c_void,
+    src_context: Handle,
+    src_pitch: usize,
+    src_height: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_z: usize,
+    dst_lod: usize,
+    dst_memory_type: u32,
+    dst_host: *mut c_void,
+    dst_device: DevPtr,
+    dst_array: *mut c_void,
+    dst_context: Handle,
+    dst_pitch: usize,
+    dst_height: usize,
+    width_in_bytes: usize,
+    height: usize,
+    depth: usize,
+}
+
 /// `CU_MEMORYTYPE_DEVICE`.
 const MEMORYTYPE_DEVICE: u32 = 2;
+
+/// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED`.
+const PEER_ACCESS_ALREADY_ENABLED: CuResult = 704;
 
 macro_rules! driver {
     ($($name:ident : fn($($arg:ty),*);)*) => {
@@ -107,6 +140,10 @@ driver! {
     cuEventSynchronize: fn(Handle);
     cuEventElapsedTime: fn(*mut f32, Handle, Handle);
     cuEventDestroy_v2: fn(Handle);
+    cuDeviceCanAccessPeer: fn(*mut i32, i32, i32);
+    cuCtxEnablePeerAccess: fn(Handle, u32);
+    cuMemcpyPeer: fn(DevPtr, Handle, DevPtr, Handle, usize);
+    cuMemcpy3DPeer: fn(*const Memcpy3dPeer);
 }
 
 thread_local! {
@@ -399,6 +436,70 @@ impl Cuda {
             height: rows,
         };
         self.check(unsafe { (self.f.cuMemcpy2D_v2)(&m) }, "cuMemcpy2D_v2")
+    }
+
+    /// Whether this context's device can address `peer`'s memory directly. When it can, enable it (once a pair; an
+    /// access already enabled is not an error). `false`: copies between the two still work (`copy_peer`), staged by the
+    /// driver.
+    pub fn enable_peer(&self, peer: &Cuda) -> Result<bool, String> {
+        let mut can = 0;
+        self.check(unsafe { (self.f.cuDeviceCanAccessPeer)(&mut can, self.dev, peer.dev) }, "cuDeviceCanAccessPeer")?;
+        if can == 0 {
+            return Ok(false);
+        }
+        self.bind()?;
+        let r = unsafe { (self.f.cuCtxEnablePeerAccess)(peer._ctx, 0) };
+        if r != PEER_ACCESS_ALREADY_ENABLED {
+            self.check(r, "cuCtxEnablePeerAccess")?;
+        }
+        Ok(true)
+    }
+
+    /// `bytes` from `src` in `from`'s context to `dst` in this one (`cuMemcpyPeer`: correct with or without peer access).
+    pub fn copy_peer(&self, dst: DevPtr, from: &Cuda, src: DevPtr, bytes: usize) -> Result<(), String> {
+        self.bind()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.check(unsafe { (self.f.cuMemcpyPeer)(dst, self._ctx, src, from._ctx, bytes) }, "cuMemcpyPeer")
+    }
+
+    /// `rows` copies of `width` bytes from `from`'s memory (row i at `src + i·spitch`) to this context's (row i at
+    /// `dst + i·dpitch`), in ONE driver call (`cuMemcpy3DPeer`, depth 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy2d_peer(&self, dst: DevPtr, dpitch: usize, from: &Cuda, src: DevPtr, spitch: usize, width: usize, rows: usize) -> Result<(), String> {
+        self.bind()?;
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        let m = Memcpy3dPeer {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_z: 0,
+            src_lod: 0,
+            src_memory_type: MEMORYTYPE_DEVICE,
+            src_host: std::ptr::null(),
+            src_device: src,
+            src_array: std::ptr::null_mut(),
+            src_context: from._ctx,
+            src_pitch: spitch,
+            src_height: rows,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_z: 0,
+            dst_lod: 0,
+            dst_memory_type: MEMORYTYPE_DEVICE,
+            dst_host: std::ptr::null_mut(),
+            dst_device: dst,
+            dst_array: std::ptr::null_mut(),
+            dst_context: self._ctx,
+            dst_pitch: dpitch,
+            dst_height: rows,
+            width_in_bytes: width,
+            height: rows,
+            depth: 1,
+        };
+        self.check(unsafe { (self.f.cuMemcpy3DPeer)(&m) }, "cuMemcpy3DPeer")
     }
 
     pub fn zeros(&self, bytes: usize) -> Result<DevPtr, String> {
