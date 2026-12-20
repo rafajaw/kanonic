@@ -249,6 +249,16 @@ extern "C" void emu_k3pda_sel(const uint64_t *table, const int32_t *sel, int k, 
     *hits = h;
 }
 
+// K22, the MLA cache's fixed-base stores, over `blocks` blocks (check_kvstore.c); its four words zeroed here.
+extern "C" void emu_kv_store(const int64_t *dots, const int32_t *grids, int h_n, int dn, int dvh, int base_k, int base_v,
+                             int32_t *out_k, int32_t *out_v, int64_t *out_wide, unsigned blocks, uint64_t *words) {
+    unsigned long long w[4] = {0, 0, 0, 0};
+    emu_launch(blocks, [&] {
+        k3q_kv_store((const long long *)dots, grids, h_n, dn, dvh, base_k, base_v, out_k, out_v, (long long *)out_wide, w);
+    });
+    for (int i = 0; i < 4; i++) words[i] = w[i];
+}
+
 // k3q_planes alone (check_k3dp8.c reads the groups' marks).
 extern "C" void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
     emu_launch(2, [&] { k3q_planes(ahat, n, vecs, planes); });

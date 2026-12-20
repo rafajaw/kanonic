@@ -716,6 +716,28 @@ fn write_af1b_vectors(path: &Path) -> Af1bHard {
     h
 }
 
+/// K22 (check_kvstore.c): the MLA cache's fixed-base KF19 stores (the cache row, k_pass and v), emulated at 1, 3 and 64
+/// blocks, against the header's encode and the machine's own pre-clamp formula, value by value.
+#[test]
+#[ignore = "needs gcc and g++: the CPU check of K22"]
+fn the_mla_cache_stores_match_the_header() {
+    let out = root().join("out/gpu");
+    std::fs::create_dir_all(&out).expect("out/gpu");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("c");
+    let ok = |s: std::process::ExitStatus, what: &str| assert!(s.success(), "{what} failed");
+    let (eo, co, exe) = (out.join("emu_kvstore.o"), out.join("check_kvstore.o"), out.join("check_kvstore"));
+    ok(Command::new("g++").args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&eo).arg(dir.join("emu_kernels.cpp")).status().expect("run g++"), "g++");
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&co).arg(dir.join("check_kvstore.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&exe).arg(&co).arg(&eo).arg("-lm").status().expect("link"), "the link");
+    for threads in ["32", "256"] {
+        let run = Command::new(&exe).env("K3Q_EMU_THREADS", threads).output().expect("run the K22 check");
+        let text = String::from_utf8_lossy(&run.stdout);
+        println!("K22, {threads} threads a block:\n{text}");
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.contains(" 0 fail") && run.status.success(), "K22 differs from the header");
+    }
+}
+
 /// K3PDAS (check_k3pdas.c): an expert batch whose items come from the router's ids and the layer's resident table on the
 /// device, both batches, both forms in one table, an id out of range, against the header's sequential row dot.
 #[test]

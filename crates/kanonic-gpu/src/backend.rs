@@ -28,12 +28,12 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use kanonic_load::weights::{Int16Tensor, Mxfp4Tensor};
 use kanonic_machine::lut::Luts;
-use kanonic_machine::model::{DsaArgs, LayerChunkArgs, LayerDeviceArgs, MatmulBackend, MlaAttnArgs};
+use kanonic_machine::model::{DsaArgs, LayerChunkArgs, LayerDeviceArgs, MatmulBackend, MlaAppendArgs, MlaAttnArgs};
 use kanonic_machine::ops::{af1_store_i64, af1_to_mxfp8, af1_to_q69, conv4_silu, conv4_silu_exact, kda_alpha, kda_beta, kda_head_step,
                            kda_z9, kf19_scale_q115, l2norm_q015_exact, mix_entries, moe_aggregate, moe_combine, rmsnorm, rmsnorm_af1,
                            router_score, router_select, router_weights, sig_gate_q115, situ_glu, Af1, Dots, Mxfp8Vec, RawRows,
                            CONV_SILU_GRID, RMS_EPS_DEN, RMS_EPS_E_MIN, RMS_OUT_GRID, SK_RSHR, V_TO_SK_ALIGN};
-use kanonic_machine::state::KdaLayerState;
+use kanonic_machine::state::{KdaLayerState, MLA_CACHE_GRID, MLA_KPASS_GRID, MLA_V_GRID};
 use kanonic_machine::sites::Sites;
 
 use crate::cuda::{arg, Cuda};
@@ -272,6 +272,28 @@ pub trait Device {
                 }
             }
         }
+    }
+    /// K22: the MLA cache's fixed-base KF19 stores of `h_n` heads of `dn + dvh` dots (head-major: i64 at `dots`, their
+    /// grids i32 at `grids`): the first `dn` of a head onto `base_k` into `out_k` (h_n·dn i32; and into `out_wide` as i64
+    /// when it is not 0), the rest onto `base_v` into `out_v` (h_n·dvh i32), over `blocks` blocks. A GPU leaves its
+    /// observations in the four u64 at `words` (zeroed by the caller; [`kv_obs_to_sites`]) and returns `None`. This
+    /// default runs the machine's own store (`Model::store_kv`, the append's) and returns its Sites.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store(&self, dots: Buf, grids: Buf, h_n: usize, dn: usize, dvh: usize, base_k: i32, base_v: i32, out_k: Buf, out_v: Buf,
+                out_wide: Buf, blocks: usize, words: Buf) -> Option<Sites> {
+        let _ = (blocks, words);
+        assert_eq!((base_k, base_v), (MLA_KPASS_GRID, MLA_V_GRID), "the host device stores on the machine's bases");
+        let n = h_n * (dn + dvh);
+        let kv = RawRows { dots: vec_of(&self.read(dots, 8 * n)), grids: vec_of(&self.read(grids, 4 * n)) };
+        let mut sites = Sites::new();
+        let (k, v) = kanonic_machine::model::Model::store_kv(&kv, h_n, dn, dvh, &mut sites, true);
+        self.write(out_k, bytes_of(&k));
+        self.write(out_v, bytes_of(&v));
+        if out_wide != 0 {
+            let w: Vec<i64> = k.iter().map(|&x| x as i64).collect();
+            self.write(out_wide, bytes_of(&w));
+        }
+        Some(sites)
     }
     /// The per-kernel device timer, when the device has one and it is on (`--kernel-times 1`).
     fn ktimer(&self) -> Option<Rc<crate::cuda::KTimer>> {
@@ -579,6 +601,21 @@ pub(crate) fn k8_obs_to_sites(ob: &[u64], site: &str, sites: &mut Sites) -> u64 
         sites.observe_amax_int(site, ob[4] as i64, RMS_OUT_GRID);
     }
     ob[6]
+}
+
+/// K22's four words into a Sites through the calls `Model::store_kv` makes with `observe` (the append's): the
+/// pre-clamp maxima of the k and of the v values (f64 bits; observed only when the row has such values, `has_k` /
+/// `has_v`, as the machine's `None` is not), then the saturations and the stored maxima (k low, v high).
+pub(crate) fn kv_obs_to_sites(w: &[u64], has_k: bool, has_v: bool, sites: &mut Sites) {
+    if has_k {
+        sites.observe_amax("mla_kpass_preclamp", f64::from_bits(w[0]));
+    }
+    if has_v {
+        sites.observe_amax("mla_v_preclamp", f64::from_bits(w[1]));
+    }
+    sites.mla_cache_sat += w[2];
+    sites.observe_amax_int("mla_kpass_store", (w[3] as u32) as i64, MLA_KPASS_GRID);
+    sites.observe_amax_int("mla_v_store", (w[3] >> 32) as i64, MLA_V_GRID);
 }
 
 /// K2M's per-block partials (each sized for its block count): found, finest grid, aligned amax lo / hi.
@@ -1002,6 +1039,8 @@ pub struct CudaDevice {
     k3pdam: *mut c_void,
     /// K3PDAS: K3PDAM over the items the router's selection names on the device.
     k3pdas: *mut c_void,
+    /// K22: the MLA cache's fixed-base KF19 stores.
+    kvs: *mut c_void,
     k3pdam_table: std::cell::RefCell<(Buf, usize)>,
     k18: *mut c_void,
     k19: *mut c_void,
@@ -1067,6 +1106,7 @@ impl CudaDevice {
         let (kpl, k3pda) = (cu.function(m, "k3q_planes")?, cu.function(m, "k3q_k3pda_mxfp4")?);
         let k3pdam = cu.function(m, "k3q_k3pda_many")?;
         let k3pdas = cu.function(m, "k3q_k3pda_sel")?;
+        let kvs = cu.function(m, "k3q_kv_store")?;
         let k18 = cu.function(m, "k3q_k18_mla_core")?;
         let k19 = cu.function(m, "k3q_k19_dsa_scores")?;
         let k5 = cu.function(m, "k3q_k5_moe_middle")?;
@@ -1094,7 +1134,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1237,6 +1277,17 @@ impl Device for CudaDevice {
             arg(&mut tb), arg(&mut sb), arg(&mut ki), arg(&mut ne), arg(&mut wh), arg(&mut ri), arg(&mut ci), arg(&mut oi), arg(&mut pl), arg(&mut ah),
             arg(&mut xs), arg(&mut d0), arg(&mut e0), arg(&mut d1), arg(&mut e1), arg(&mut sp), arg(&mut h), arg(&mut er),
         ]));
+    }
+    fn kv_store(&self, dots: Buf, grids: Buf, h_n: usize, dn: usize, dvh: usize, base_k: i32, base_v: i32, out_k: Buf, out_v: Buf,
+                out_wide: Buf, blocks: usize, words: Buf) -> Option<Sites> {
+        assert!(h_n * (dn + dvh) < i32::MAX as usize && blocks > 0, "GPU backend: K22 indexes its values in an int");
+        let (mut d, mut g, mut hi, mut dni, mut dvi, mut bk, mut bv) = (dots, grids, h_n as i32, dn as i32, dvh as i32, base_k, base_v);
+        let (mut ok_, mut ov, mut ow, mut w) = (out_k, out_v, out_wide, words);
+        ok(self.cu.launch(self.kvs, blocks as u32, THREADS, &mut [
+            arg(&mut d), arg(&mut g), arg(&mut hi), arg(&mut dni), arg(&mut dvi), arg(&mut bk), arg(&mut bv), arg(&mut ok_), arg(&mut ov),
+            arg(&mut ow), arg(&mut w),
+        ]));
+        None
     }
     fn sync(&self) {
         ok(self.cu.sync())
@@ -2240,6 +2291,9 @@ pub struct GpuStats {
     /// MLA attention cores on the device (K18), and the cache rows uploaded to their mirrors.
     pub mla_calls: Cell<u64>,
     pub mla_rows: Cell<u64>,
+    /// MLA rows derived ON the device into their mirrors (`mla_append`, K22), and the mirrors grown on the device.
+    pub mla_appends: Cell<u64>,
+    pub mla_grows: Cell<u64>,
     /// DSA score sets on the device (K19), and the keys uploaded to their mirrors.
     pub dsa_calls: Cell<u64>,
     pub dsa_rows: Cell<u64>,
@@ -2480,6 +2534,9 @@ pub struct GpuBackend<D: Device> {
     /// (q, the set, the gate, gated, the words); the next tag.
     mla: RefCell<HashMap<usize, (u64, usize, usize, Buf, Buf, Buf)>>,
     mla_s: RefCell<[Scratch; 5]>,
+    /// `mla_append`'s two blocks: the one written and read (c_kv, the observation words), the work (the norm's, the
+    /// product's, the store's).
+    mla_a: RefCell<[Scratch; 2]>,
     mla_tag: Cell<u64>,
     /// Each DSA layer's key mirror (tag, rows held, capacity in rows, the keys) and its scratch (q, w,
     /// the scores, the error word). Tags come from `mla_tag` (unique across both mirrors).
@@ -2716,6 +2773,7 @@ impl<D: Device> GpuBackend<D> {
             nochunk,
             mla: RefCell::new(HashMap::new()),
             mla_s: RefCell::new(std::array::from_fn(|_| Scratch::default())),
+            mla_a: RefCell::new(std::array::from_fn(|_| Scratch::default())),
             mla_tag: Cell::new(0),
             dsa: RefCell::new(HashMap::new()),
             dsa_s: RefCell::new(std::array::from_fn(|_| Scratch::default())),
@@ -4440,6 +4498,7 @@ impl<D: Device> GpuBackend<D> {
         release_scratch(dev, &mut self.kchunk.borrow_mut()[..]);
         release_scratch(dev, &mut self.echunk.borrow_mut()[..]);
         release_scratch(dev, &mut self.mla_s.borrow_mut()[..]);
+        release_scratch(dev, &mut self.mla_a.borrow_mut()[..]);
         release_scratch(dev, &mut self.dsa_s.borrow_mut()[..]);
         self.retired.set(false);
     }
@@ -4915,6 +4974,92 @@ impl<D: Device> GpuBackend<D> {
     /// shards: each card computes its rows from its own slice (x copied to it first), every card's work launched before
     /// any is gathered, then each card's dots gathered into `dots` at its rows. Without shards: K1 on this card's whole
     /// matrix. Every dot is K1's either way.
+    /// The layer's cache mirror made to hold `ms`'s rows with room for `extra` more; returns (tag, capacity, k_pass,
+    /// k_rot, v), `widths` being a row's bytes in each. The mirror is this state's when its tag and row count are the
+    /// state's record: then only the rows appended since are uploaded, and when the room runs out it grows ON the device
+    /// (the rows it holds copied into buffers twice the size, the old entry valid until they are). Otherwise every row is
+    /// uploaded under a fresh tag. A row to upload that the host does not hold whole (`mla_append` leaves its rows on the
+    /// device only) declines (`None`) before anything changes, and the machine's CPU path derives it. Afterwards the map
+    /// and `ms.mirror` say (tag, the state's rows).
+    ///
+    /// The buffers are one group from the first alloc through the writes and the map's insertion, and a replaced entry is
+    /// removed before its buffers are freed: a failure must leave neither the old entry (a later release would free it
+    /// twice) nor the new buffers. A different state into the existing capacity keeps the pointers in the map but makes the
+    /// entry INVALID (tag 0, rows 0) BEFORE row 0 is overwritten: a failed write leaves it invalid, releasable and
+    /// needing a whole upload on retry.
+    fn get_mla_mirror(&self, layer: usize, ms: &mut kanonic_machine::state::MlaLayerState, widths: (usize, usize, usize), extra: usize)
+        -> Option<(u64, usize, Buf, Buf, Buf)> {
+        let (wkp, wkr, wv) = widths;
+        let n = ms.k_pass.len();
+        let mut mirrors = self.mla.borrow_mut();
+        let m = mirrors.get(&layer).copied();
+        let valid = matches!(m, Some((tag, rows, capacity, ..)) if tag != 0 && tag == ms.mirror.tag && rows == ms.mirror.rows && rows <= n && rows <= capacity);
+        let from = if valid { m.map_or(0, |e| e.1) } else { 0 };
+        if ms.k_rot.len() != n || ms.v.len() != n || (from..n).any(|i| 4 * ms.k_pass[i].len() != wkp || 4 * ms.k_rot[i].len() != wkr || 4 * ms.v[i].len() != wv) {
+            return None;
+        }
+        let need = n + extra;
+        let mut group = FreeOnDrop::new(self);
+        let (tag, capacity, kp, kr, v) = match m {
+            Some((tag, rows, capacity, kp, kr, v)) if valid => {
+                if need <= capacity {
+                    (tag, capacity, kp, kr, v)
+                } else {
+                    let grown = (2 * need).max(self.mla_min_capacity);
+                    let (nkp, nkr, nv) = (group.alloc(wkp * grown), group.alloc(wkr * grown), group.alloc(wv * grown));
+                    if rows > 0 {
+                        self.dev.copy(nkp, kp, wkp * rows);
+                        self.dev.copy(nkr, kr, wkr * rows);
+                        self.dev.copy(nv, v, wv * rows);
+                    }
+                    mirrors.remove(&layer);
+                    for b in [kp, kr, v] {
+                        self.free_owned(b);
+                    }
+                    self.stats.mla_grows.set(self.stats.mla_grows.get() + 1);
+                    (tag, grown, nkp, nkr, nv)
+                }
+            }
+            _ => {
+                let (capacity, kp, kr, v) = match m {
+                    Some((_, _, capacity, kp, kr, v)) if need <= capacity => {
+                        if let Some(e) = mirrors.get_mut(&layer) {
+                            *e = (0, 0, capacity, kp, kr, v);
+                        }
+                        (capacity, kp, kr, v)
+                    }
+                    Some((_, _, _, kp, kr, v)) => {
+                        mirrors.remove(&layer);
+                        for b in [kp, kr, v] {
+                            self.free_owned(b);
+                        }
+                        let capacity = (2 * need).max(self.mla_min_capacity);
+                        (capacity, group.alloc(wkp * capacity), group.alloc(wkr * capacity), group.alloc(wv * capacity))
+                    }
+                    None => {
+                        let capacity = (2 * need).max(self.mla_min_capacity);
+                        (capacity, group.alloc(wkp * capacity), group.alloc(wkr * capacity), group.alloc(wv * capacity))
+                    }
+                };
+                self.mla_tag.set(self.mla_tag.get() + 1);
+                (self.mla_tag.get(), capacity, kp, kr, v)
+            }
+        };
+        {
+            let _t = span("gpu.write");
+            for i in from..n {
+                self.dev.write(kp + (wkp * i) as Buf, bytes_of(&ms.k_pass[i]));
+                self.dev.write(kr + (wkr * i) as Buf, bytes_of(&ms.k_rot[i]));
+                self.dev.write(v + (wv * i) as Buf, bytes_of(&ms.v[i]));
+            }
+        }
+        self.stats.mla_rows.set(self.stats.mla_rows.get() + (n - from) as u64);
+        mirrors.insert(layer, (tag, n, capacity, kp, kr, v));
+        group.take(); // the map owns the three buffers
+        ms.mirror = kanonic_machine::state::MlaMirror { tag, rows: n };
+        Some((tag, capacity, kp, kr, v))
+    }
+
     fn k1_sharded(&self, name: &str, w: &Int16Tensor, x: Buf, dots: Buf) {
         let (rows, cols) = (w.rows, w.cols);
         if self.shards.is_empty() {
@@ -5489,9 +5634,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
     }
 
     fn mla_attention(&self, a: MlaAttnArgs<'_>) -> Option<(Vec<i32>, u64, i64, u64)> {
-        // The MLA core on the device over
-        // a MIRROR of the cache. The mirror is valid for this state only if both its tag and its row count match the
-        // state's record; then only the rows appended since are uploaded. Anything else uploads whole under a fresh tag.
+        // The MLA core on the device over a MIRROR of the cache ([`GpuBackend::get_mla_mirror`]).
         if !self.layer_step || self.nomla {
             return None;
         }
@@ -5505,66 +5648,15 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             && ms.v.len() == n
             && q.len() == h_n * (dn + dr)
             && gate.len() == h_n * dvh
-            && ms.k_pass.iter().all(|r| r.len() == h_n * dn)
-            && ms.k_rot.iter().all(|r| r.len() == dr)
-            && ms.v.iter().all(|r| r.len() == h_n * dvh);
+            && ms.k_rot.iter().all(|r| r.len() == dr);
         if !shapes {
             self.stats.declined.set(self.stats.declined.get() + 1);
             return None;
         }
-        let (wkp, wkr, wv) = (4 * h_n * dn, 4 * dr, 4 * h_n * dvh);
-        let mut mirrors = self.mla.borrow_mut();
-        let m = mirrors.get(&layer).copied();
-        let valid = matches!(m, Some((tag, rows, capacity, ..)) if tag != 0 && tag == ms.mirror.tag && rows == ms.mirror.rows && rows <= n && n <= capacity);
-        // The three buffers are one group from the first alloc through the writes and the cache insertion, and the
-        // replaced entry is removed before its buffers are freed: a failure below must leave neither the old entry
-        // (a later release would free it twice) nor the new buffers.
-        let mut group = FreeOnDrop::new(self);
-        let (tag, from, capacity, kp, kr, v) = if valid {
-            // Append: keep the committed prefix; the map's tag/rows stay the committed ones until the last write.
-            let (tag, rows, capacity, kp, kr, v) = m.unwrap();
-            (tag, rows, capacity, kp, kr, v)
-        } else {
-            // Whole upload. A different state into the existing capacity: keep the pointers/capacity in the map but make
-            // the entry INVALID (tag 0, rows 0) BEFORE row 0 is overwritten; a failed write leaves it invalid, releasable
-            // and requiring a whole upload on retry. A grow: detach the old entry, free it (a failed
-            // free retires) and guard the new buffers.
-            let (capacity, kp, kr, v) = match m {
-                Some((_, _, capacity, kp, kr, v)) if n <= capacity => {
-                    if let Some(e) = mirrors.get_mut(&layer) {
-                        *e = (0, 0, capacity, kp, kr, v);
-                    }
-                    (capacity, kp, kr, v)
-                }
-                Some((_, _, _, kp, kr, v)) => {
-                    mirrors.remove(&layer);
-                    for b in [kp, kr, v] {
-                        self.free_owned(b);
-                    }
-                    let capacity = (2 * n).max(self.mla_min_capacity);
-                    (capacity, group.alloc(wkp * capacity), group.alloc(wkr * capacity), group.alloc(wv * capacity))
-                }
-                None => {
-                    let capacity = (2 * n).max(self.mla_min_capacity);
-                    (capacity, group.alloc(wkp * capacity), group.alloc(wkr * capacity), group.alloc(wv * capacity))
-                }
-            };
-            self.mla_tag.set(self.mla_tag.get() + 1);
-            (self.mla_tag.get(), 0, capacity, kp, kr, v)
+        let Some((_, _, kp, kr, v)) = self.get_mla_mirror(layer, ms, (4 * h_n * dn, 4 * dr, 4 * h_n * dvh), 0) else {
+            self.stats.declined.set(self.stats.declined.get() + 1);
+            return None;
         };
-        {
-            let _t = span("gpu.write");
-            for i in from..n {
-                self.dev.write(kp + (wkp * i) as Buf, bytes_of(&ms.k_pass[i]));
-                self.dev.write(kr + (wkr * i) as Buf, bytes_of(&ms.k_rot[i]));
-                self.dev.write(v + (wv * i) as Buf, bytes_of(&ms.v[i]));
-            }
-        }
-        self.stats.mla_rows.set(self.stats.mla_rows.get() + (n - from) as u64);
-        mirrors.insert(layer, (tag, n, capacity, kp, kr, v));
-        group.take(); // the map owns the three buffers
-        ms.mirror = kanonic_machine::state::MlaMirror { tag, rows: n };
-        drop(mirrors);
         let tables = self.tables4(luts);
         let mut s = self.mla_s.borrow_mut();
         // the set's buffer sized once for the largest set: sized to the set, it grew 4 bytes a token (a re-allocation each)
@@ -5592,6 +5684,97 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         let sat: u64 = (0..h_n).map(|h| w[4 * h + 2]).sum();
         self.stats.mla_calls.set(self.stats.mla_calls.get() + 1);
         Some((gated, sat, amax, clamps))
+    }
+
+    fn mla_append(&self, a: MlaAppendArgs<'_>) -> Option<Sites> {
+        // The new position's k_pass / v derived ON the device into the mirror at row n: c_kv's norm (KNM, K8's input
+        // mode on the cache grid), the kv_b product (K1, by rows over the shards), the per-head stores (K22) straight
+        // into the mirror's row, k_rot written beside them. ONE write (c_kv, the zeroed words), one sync, ONE read
+        // (the observation words); the Sites through the calls `derive_kv` makes.
+        if !self.layer_step || self.nomla {
+            return None;
+        }
+        let MlaAppendArgs { layer, ms, c_kv, k_rot, norm: (norm_name, nw), kv_b: (kvb_name, bw), dims: (h_n, dn, dr, dvh) } = a;
+        let (lora, rows, n) = (c_kv.len(), h_n * (dn + dvh), ms.k_pass.len());
+        let shapes = lora > 0
+            && rows > 0
+            && k_rot.len() == dr
+            && nw.q.len() == lora
+            && !nw.e_rows.is_empty()
+            && (bw.rows, bw.cols) == (rows, lora)
+            && bw.e_rows.len() == rows
+            && rows < i32::MAX as usize
+            && ms.c_kv.len() == n;
+        let mirror = if shapes { self.get_mla_mirror(layer, ms, (4 * h_n * dn, 4 * dr, 4 * h_n * dvh), 1) } else { None };
+        let Some((tag, capacity, kp, kr, v)) = mirror else {
+            self.stats.declined.set(self.stats.declined.get() + 1);
+            return None;
+        };
+        let blocks = |m: usize| m.div_ceil(THREADS as usize).clamp(1, 256);
+        let (g, g2) = (blocks(lora), blocks(rows));
+        let rb = |name: &str, bytes: &[u8], len: usize| -> Buf {
+            self.resident(name, 1, len, || Resident { weights: self.upload(bytes), w_se: None, rows: 1, cols: len, packed: false }).0
+        };
+        let w_norm = self.resident_i16(&format!("{norm_name}#mla"), &nw.q);
+        let unit_b = rb(&format!("#unit_gate{lora}"), bytes_of(&vec![32768i64; lora]), lora);
+        let grids: Vec<i32> = bw.e_rows.iter().map(|&e| e + RMS_OUT_GRID).collect();
+        let grids_b = rb(&format!("{kvb_name}#grids_rms"), bytes_of(&grids), rows);
+        // The written-and-read block: c_kv as i64, then 13 words (K8's 8, its error flag, K22's 4). The work: the
+        // normed row, its unused gated copy, KNM's scratch and partials, the product's dots.
+        let io = packed(&[8 * lora, 8 * 13]);
+        let wk = packed(&[4 * lora, 4 * lora, 8 * lora, 16 * g, 24 * g, 8 * rows]);
+        let mut s = self.mla_a.borrow_mut();
+        let blk = s[0].get(&self.dev, &self.retired, io.end);
+        let work = s[1].get(&self.dev, &self.retired, wk.end);
+        let (at, w_at) = (|k: usize| blk + io.off[k] as Buf, |k: usize| work + wk.off[k] as Buf);
+        let ob = |k: usize| at(1) + (8 * k) as Buf;
+        let mut first: Vec<u8> = Vec::with_capacity(io.end);
+        for &x in c_kv {
+            first.extend_from_slice(&(x as i64).to_le_bytes());
+        }
+        first.resize(io.end, 0);
+        let (knm_s, kv_s) = {
+            {
+                let _t = span("gpu.write");
+                self.dev.write(blk, &first);
+                self.dev.write(kr + (4 * dr * n) as Buf, bytes_of(k_rot));
+            }
+            let _t = span("gpu.kernel");
+            let knm_s = self.dev.knm(blk, None, MLA_CACHE_GRID, lora, w_norm, nw.e_rows[0], unit_b, w_at(1), g, w_at(2), w_at(3), w_at(4), w_at(0),
+                                     ob(0), ob(8), "", "rms_out_kv_a");
+            self.k1_sharded(kvb_name, bw, w_at(0), w_at(5));
+            let kv_s = self.dev.kv_store(w_at(5), grids_b, h_n, dn, dvh, MLA_KPASS_GRID, MLA_V_GRID, kp + (4 * h_n * dn * n) as Buf,
+                                         v + (4 * h_n * dvh * n) as Buf, 0, g2, ob(9));
+            self.dev.sync();
+            (knm_s, kv_s)
+        };
+        let rd = {
+            let _t = span("gpu.read");
+            self.dev.read(at(1), 8 * 13)
+        };
+        let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
+        let mut sites = Sites::new();
+        match knm_s {
+            Some(x) => sites.merge(x),
+            None => {
+                assert!(w64(8) as u32 == 0, "GPU backend: the c_kv norm hit a bound the machine asserts");
+                let words: Vec<u64> = (0..8).map(w64).collect();
+                k8_obs_to_sites(&words, "rms_out_kv_a", &mut sites);
+            }
+        }
+        match kv_s {
+            Some(x) => sites.merge(x),
+            None => {
+                let words: Vec<u64> = (9..13).map(w64).collect();
+                kv_obs_to_sites(&words, dn > 0, dvh > 0, &mut sites);
+            }
+        }
+        drop(s);
+        // The row is the mirror's: the map and the state's record say n + 1.
+        self.mla.borrow_mut().insert(layer, (tag, n + 1, capacity, kp, kr, v));
+        ms.mirror = kanonic_machine::state::MlaMirror { tag, rows: n + 1 };
+        self.stats.mla_appends.set(self.stats.mla_appends.get() + 1);
+        Some(sites)
     }
 
     fn layer_device_chunk(&self, a: LayerChunkArgs<'_, '_>) -> Option<(Vec<Vec<i64>>, Vec<Vec<i64>>, Sites)> {

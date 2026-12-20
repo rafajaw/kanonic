@@ -955,6 +955,68 @@ extern "C" __global__ void k3q_k3pda_many(const struct k3q_k3pda_item *items, in
                 (long long *)it->dots, (int32_t *)it->e_acc, spread, hits, (const uint32_t *)it->planes, b - it->block0);
 }
 
+// K22: the MLA cache's fixed-base KF19 stores: the machine's `mla_kv_store` (h_n heads of dn + dvh values: k_pass, v)
+// and `encode_cache_row` (one head of kv_lora + d_rope values: c_kv, k_rot). `h_n` heads of dn + dvh values, head-major in
+// dots / grids. Each value's exact dot is KF19-encoded onto a fixed base: `base_k` for the first dn of a head, `base_v`
+// for the rest. Outputs: out_k[h·dn + d] and out_v[h·dvh + d]; `out_wide`, when not null, the out_k values widened to i64
+// (a norm's input). The observations, into four words the caller zeroed (grid-strided over the values, a block's
+// maxima reduced in shared memory, then one atomic each):
+// - w[0], w[1]: the largest pre-clamp magnitude |dot|·2^grid of the k and of the v values, the machine's own
+//   (double)|dot| scaled exactly (ldexp), as f64 bits. The magnitudes are non-negative doubles, whose bit patterns order
+//   as unsigned integers, so atomicMax on the bits is the max; a row with no k (or v) value leaves its word 0;
+// - w[2]: the saturations; w[3]: the stored values' largest magnitudes, k in its low 32 bits and v in its high 32.
+extern "C" __global__ void k3q_kv_store(const long long *dots, const int32_t *grids, int h_n, int dn, int dvh, int base_k,
+                                        int base_v, int32_t *out_k, int32_t *out_v, long long *out_wide,
+                                        unsigned long long *w) {
+    __shared__ unsigned long long fk_s[K3Q_THREADS], fv_s[K3Q_THREADS];
+    __shared__ unsigned long long u_s[K3Q_THREADS];
+    int t = threadIdx.x, wd = dn + dvh, n = h_n * wd, e = 0;
+    unsigned long long fk = 0, fv = 0;
+    unsigned km = 0, vm = 0;
+    uint64_t s = 0;
+    for (int i = (int)(blockIdx.x * blockDim.x) + t; i < n; i += (int)(gridDim.x * blockDim.x)) {
+        int h = i / wd, d = i % wd;
+        long long x = dots[i];
+        int32_t g = grids[i];
+        unsigned long long m = x < 0 ? (unsigned long long)0 - (unsigned long long)x : (unsigned long long)x;
+        double mag = ldexp((double)m, g);
+        unsigned long long bits = (unsigned long long)__double_as_longlong(mag);
+        uint64_t s1 = 0;
+        int k = d < dn;
+        int32_t v = k3q_kf19_encode(k3q_from_i64(x), g, k ? base_k : base_v, &s1, &e);
+        unsigned a = (unsigned)(v < 0 ? -v : v);
+        if (k) {
+            out_k[h * dn + d] = v;
+            if (out_wide) out_wide[h * dn + d] = v;
+            if (a > km) km = a;
+            if (bits > fk) fk = bits;
+        } else {
+            out_v[h * dvh + (d - dn)] = v;
+            if (a > vm) vm = a;
+            if (bits > fv) fv = bits;
+        }
+        s += s1;
+    }
+    fk_s[t] = fk;
+    fv_s[t] = fv;
+    __syncthreads();
+    for (int r = blockDim.x / 2; r > 0; r >>= 1) {
+        if (t < r) {
+            if (fk_s[t + r] > fk_s[t]) fk_s[t] = fk_s[t + r];
+            if (fv_s[t + r] > fv_s[t]) fv_s[t] = fv_s[t + r];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        if (fk_s[0]) atomicMax(&w[0], fk_s[0]);
+        if (fv_s[0]) atomicMax(&w[1], fv_s[0]);
+    }
+    unsigned long long st = k3q_block_sum64(u_s, (unsigned long long)s);
+    if (t == 0 && st) atomicAdd(&w[2], st);
+    if (km) atomicMax((unsigned *)&w[3], km);
+    if (vm) atomicMax((unsigned *)&w[3] + 1, vm);
+}
+
 // K3PDAS: K3PDAM with its items derived on the card from the router's selection, so no table crosses the bus and the
 // host does not read `sel` mid-layer. `table` holds, for each expert e of the layer and matrix m (w1, w3, w2), the
 // resident tensor's codes, scale exponents and form at table[3·(3e + m)], [+1] and [+2] (nonzero: packed codes on

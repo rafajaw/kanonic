@@ -409,6 +409,19 @@ pub struct MlaAttnArgs<'a> {
     pub luts: &'a crate::lut::Luts,
 }
 
+/// [`MatmulBackend::mla_append`]'s arguments: the layer, its state (`ms`, its rows BEFORE this position's), the new
+/// position's cache row (`c_kv`, `k_rot`, already stored), the `kv_a_layernorm` and `kv_b_proj` weights (by name; no
+/// fault is armed when it is called), and `(h_n, dn, dr, dvh)`.
+pub struct MlaAppendArgs<'a> {
+    pub layer: usize,
+    pub ms: &'a mut crate::state::MlaLayerState,
+    pub c_kv: &'a [i32],
+    pub k_rot: &'a [i32],
+    pub norm: (&'a str, &'a Int16Tensor),
+    pub kv_b: (&'a str, &'a Int16Tensor),
+    pub dims: (usize, usize, usize, usize),
+}
+
 pub trait MatmulBackend {
     fn bf16(&self, name: &str, w: &kanonic_load::weights::Int16Tensor, x: &Af1) -> Option<crate::ops::RawRows>;
     /// Several BF16 products at once, each exactly what `bf16` returns, for a chunked prefill. `None` (the default)
@@ -515,6 +528,14 @@ pub trait MatmulBackend {
     /// Returns the gated values, their KF19 saturations, the logits' |max| and the softmax's LUT clamps; `None` (the
     /// default) lets the model compute it.
     fn mla_attention(&self, _a: MlaAttnArgs<'_>) -> Option<(Vec<i32>, u64, i64, u64)> {
+        None
+    }
+    /// The derived row (`k_pass`, `v`) of the position being appended, computed ON the device and stored straight into
+    /// its mirror of the layer's cache, with [`Model::derive_kv`]'s Sites (the append's): `c_kv`'s norm, the `kv_b_proj`
+    /// product, the per-head stores. When it answers, the mirror holds the position's row and `ms.mirror` says so; the
+    /// machine keeps the row's `k_pass`/`v` EMPTY on its side, and a CPU path that reads them derives them again first
+    /// ([`Model::hydrate_mla_rows`]). `None` (the default) lets the machine derive the row.
+    fn mla_append(&self, _a: MlaAppendArgs<'_>) -> Option<Sites> {
         None
     }
     /// A DSA layer's indexer scores (`ops::dsa_score` of every cached position) on the device, the keys
@@ -1369,7 +1390,7 @@ impl Model {
 
     /// [`Model::derive_kv`]'s row from its `kv_b_proj` product: `k_pass`/`v` stored (`mla_kv_store`), and with `observe`
     /// the append's amax sites and `mla_cache_sat`.
-    fn store_kv(kv: &crate::ops::RawRows, h_n: usize, dn: usize, dvh: usize, sites: &mut Sites, observe: bool) -> (Vec<i32>, Vec<i32>) {
+    pub fn store_kv(kv: &crate::ops::RawRows, h_n: usize, dn: usize, dvh: usize, sites: &mut Sites, observe: bool) -> (Vec<i32>, Vec<i32>) {
         if observe && h_n > 0 {
             // Each site's largest value observed ONCE: an amax site keeps the maximum of what it is
             // shown, so this is the per-value loop's result without its 2·h_n·(dn + dvh) calls. A site with no value
@@ -1430,6 +1451,40 @@ impl Model {
         if rows.len() < 2 || armed {
             return rows.iter().map(|c| self.derive_kv(pre, c, h_n, dn, dvh, sites, false)).collect();
         }
+        self.derive_kv_unfaulted(pre, rows, h_n, dn, dvh, sites)
+    }
+
+    /// Rows held only on the device's mirror ([`MatmulBackend::mla_append`]: their `k_pass`/`v` empty here), derived
+    /// on this side when a CPU path reads them: EVERY such row of the layer, so a later whole upload of the mirror finds
+    /// them all. The device derived them with no fault armed (it is asked only then), so they are derived again from
+    /// the UNFAULTED weights whatever is armed now, and their Sites are discarded (the append recorded them).
+    ///
+    /// Only the rows the state's mirror record names (`ms.mirror.rows`, those a device held for this state): an empty
+    /// row past them was never derived (a state read from its bytes and not prepared), and the CPU core still refuses it.
+    fn hydrate_mla_rows(&self, l: usize, ms: &mut MlaLayerState) {
+        let held = ms.mirror.rows.min(ms.k_pass.len());
+        let missing: Vec<usize> = (0..held).filter(|&r| ms.k_pass[r].is_empty()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let cfg = &self.cfg;
+        let (h_n, dn, dvh) = (cfg.num_attention_heads, cfg.qk_nope_head_dim, cfg.v_head_dim);
+        let pre = format!("model.layers.{l}.self_attn.");
+        let mut discarded = Sites::new();
+        for batch in missing.chunks(self.lazy_kv_batch.get().max(1)) {
+            let rows: Vec<&[i32]> = batch.iter().map(|&r| ms.c_kv[r].as_slice()).collect();
+            let derived = self.derive_kv_unfaulted(&pre, &rows, h_n, dn, dvh, &mut discarded);
+            for (&r, (kp, vr)) in batch.iter().zip(derived) {
+                ms.k_pass[r] = kp;
+                ms.v[r] = vr;
+            }
+        }
+    }
+
+    /// [`Model::derive_kv_many`]'s rows from the unfaulted weights whatever is armed: each row's `rmsnorm` in order,
+    /// ONE `kv_b_proj` product for all of them (the backend's `bf16_many`, else its `bf16` a row, else this CPU's), each
+    /// row's store; `derive_kv`'s values (`observe` false).
+    fn derive_kv_unfaulted(&self, pre: &str, rows: &[&[i32]], h_n: usize, dn: usize, dvh: usize, sites: &mut Sites) -> Vec<(Vec<i32>, Vec<i32>)> {
         let norm_w = self.t(&format!("{pre}kv_a_layernorm.weight"));
         let xs: Vec<Af1> = rows
             .iter()
@@ -1445,10 +1500,7 @@ impl Model {
             match self.backend() {
                 Some(b) => match b.bf16_many(&name, w, &xs) {
                     Some(v) => v,
-                    None => {
-                        drop(_s);
-                        xs.iter().map(|x| self.dots_bf16_tf(&name, x)).collect()
-                    }
+                    None => xs.iter().map(|x| b.bf16(&name, w, x).unwrap_or_else(|| matmul_bf16(w, x))).collect(),
                 },
                 None => crate::ops::matmul_bf16_many(w, &xs),
             }
@@ -1807,7 +1859,27 @@ impl Model {
         // its copy from the committed fields under its own weights at entry
         // (`rederive_mla_cache`), which is what makes the transition it
         // defends `T_W(committed pre-state)` by construction.
-        let (k_pass, v_row) = self.derive_kv(&pre, &c_kv, h_n, dn, dvh, sites, true);
+        // On the device when the backend takes it: the row is then held only in the device's mirror.
+        let (norm_name, kvb_name) = (format!("{pre}kv_a_layernorm.weight"), format!("{pre}kv_b_proj.weight"));
+        let device = match self.backend() {
+            Some(b) if self.device_hooks_ok() && !ms.lazy_kv => b.mla_append(MlaAppendArgs {
+                layer: l,
+                ms: &mut *ms,
+                c_kv: &c_kv,
+                k_rot: &k_rot,
+                norm: (&norm_name, self.t(&norm_name)),
+                kv_b: (&kvb_name, self.t(&kvb_name)),
+                dims: (h_n, dn, cfg.qk_rope_head_dim, dvh),
+            }),
+            _ => None,
+        };
+        let (k_pass, v_row) = match device {
+            Some(s) => {
+                sites.merge(s);
+                (Vec::new(), Vec::new())
+            }
+            None => self.derive_kv(&pre, &c_kv, h_n, dn, dvh, sites, true),
+        };
         ms.c_kv.push(c_kv);
         ms.k_rot.push(k_rot);
         ms.k_pass.push(k_pass);
@@ -1903,6 +1975,10 @@ impl Model {
             }),
             _ => None,
         };
+        // The CPU core reads every row of the set: a row held only on the device's mirror is derived here first.
+        if device.is_none() && !ms.lazy_kv {
+            self.hydrate_mla_rows(l, ms);
+        }
         let (gated, gated_sat, logit_amax) = match device {
             Some((g, s, a, clamps)) => {
                 sites.lut_domain_clamp += clamps;

@@ -11,6 +11,8 @@
 // The block size is K3Q_EMU_THREADS (environment), default 256: the GPU's.
 
 #include <barrier>
+#include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +37,17 @@ static unsigned atomicMax(unsigned *p, unsigned v) {
     while (o < v && !__atomic_compare_exchange_n(p, &o, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
     }
     return o;
+}
+static unsigned long long atomicMax(unsigned long long *p, unsigned long long v) {
+    unsigned long long old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    while (old < v && !__atomic_compare_exchange_n(p, &old, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    }
+    return old;
+}
+static long long __double_as_longlong(double x) {
+    long long r;
+    memcpy(&r, &x, sizeof r);
+    return r;
 }
 
 #include "k3q_kernels.cu"

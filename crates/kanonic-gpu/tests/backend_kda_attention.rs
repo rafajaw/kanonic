@@ -91,6 +91,7 @@ fn run_pair_from(fault: Option<(usize, usize, WeightFault)>, big_state: bool) ->
     DP4A.with(|c| c.set(stats.dp4a_products.get()));
     MLA_CALLS.with(|c| c.set(stats.mla_calls.get()));
     MLA_ROWS.with(|c| c.set(stats.mla_rows.get()));
+    MLA_APPENDS.with(|c| c.set(stats.mla_appends.get()));
     DSA_CALLS.with(|c| c.set(stats.dsa_calls.get()));
     DSA_ROWS.with(|c| c.set(stats.dsa_rows.get()));
     ((stats.katt_calls.get(), stats.kda_syncs.get()), si1.kda_state_sat)
@@ -105,6 +106,8 @@ thread_local! {
     static DP4A: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The last run's MLA attention cores on the device, and the cache rows uploaded to their mirrors.
     static MLA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The last run's MLA rows derived on the device into their mirrors (`mla_append`).
+    static MLA_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MLA_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The last run's DSA score sets on the device, and the keys uploaded to their mirrors.
     static DSA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -122,8 +125,8 @@ fn mla_layers(m: &Model) -> usize {
 }
 
 /// Every MLA layer's attention core on the device (K18's host twin over the mirror), equal to the CPU token
-/// for token (logits, Sites, state: `run_pair`), and the mirror APPENDED to: one row a layer a token, never re-uploaded
-/// whole (N tokens and the MLA layers: N rows each).
+/// for token (logits, Sites, state: `run_pair`), and the mirror APPENDED to ON the device: one row a layer a token
+/// derived there (`mla_append`: N tokens and the MLA layers, N rows each), none uploaded.
 #[test]
 fn the_mla_core_runs_on_the_device_over_an_appended_mirror() {
     let m = load_model_rooted();
@@ -131,7 +134,8 @@ fn the_mla_core_runs_on_the_device_over_an_appended_mirror() {
     let ml = mla_layers(&m) as u64;
     assert!(ml > 0, "the fixture has MLA layers");
     assert_eq!(MLA_CALLS.with(|c| c.get()), N as u64 * ml, "every MLA layer's every token on the device");
-    assert_eq!(MLA_ROWS.with(|c| c.get()), N as u64 * ml, "the mirror appended: one row a layer a token");
+    assert_eq!(MLA_APPENDS.with(|c| c.get()), N as u64 * ml, "the mirror appended on the device: one row a layer a token");
+    assert_eq!(MLA_ROWS.with(|c| c.get()), 0, "no row uploaded");
 }
 
 /// Every DSA layer's indexer scores on the device (K19's host twin over the key mirror), EQUAL to the
@@ -174,9 +178,14 @@ fn with_a_small_top_k_the_device_scores_select_equal() {
 }
 
 /// ANOTHER STATE on the same device. At token `at` the device state is synced, cloned, and the CLONE steps first
-/// (appending to both mirrors); the original's records (tag, rows) then disagree with the device's, so its next step
-/// must re-upload both mirrors whole, and every token still equals the CPU (the clone's against a CPU clone).
-/// Rows a layer, each mirror: `at` (tokens 0..at) + 1 (the clone) + (at + 1) (the original, whole) + (N - 1 - at).
+/// (appending to both mirrors); the original's records (tag, rows) then disagree with the device's, and every token
+/// still equals the CPU (the clone's against a CPU clone).
+/// - The key mirror is re-uploaded whole: rows a layer `at` (tokens 0..at) + 1 (the clone) + (at + 1) (the original,
+///   whole) + (N - 1 - at).
+/// - The attention mirror holds rows the host does not (`mla_append` derives every row on the device). The original's
+///   token `at` cannot re-upload them, so its append and its core decline: the row is derived on the host, the core
+///   runs on the CPU, which derives the device-held rows again first. Its next append re-uploads the at + 1 rows whole.
+///   Per layer: N cores on the device (N + 1 tokens, one on the CPU), N rows derived on the device, at + 1 uploaded.
 #[test]
 fn a_cloned_state_steps_equal() {
     let cpu = load_model_rooted();
@@ -205,16 +214,18 @@ fn a_cloned_state_steps_equal() {
     assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
     let (ml, dl) = (mla_layers(&cpu) as u64, dsa_layers(&cpu) as u64);
     let rows = (N + at + 1) as u64;
-    assert_eq!(stats.mla_calls.get(), (N as u64 + 1) * ml, "every MLA token on the device, the clone's included");
+    assert_eq!(stats.mla_calls.get(), N as u64 * ml, "every MLA token on the device but the original's switch, the clone's included");
     assert_eq!(stats.dsa_calls.get(), (N as u64 + 1) * dl, "every DSA token on the device, the clone's included");
-    assert_eq!(stats.mla_rows.get(), rows * ml, "the original's attention mirror re-uploaded whole once");
+    assert_eq!(stats.mla_appends.get(), N as u64 * ml, "every row derived on the device but the switch's");
+    assert_eq!(stats.mla_rows.get(), (at as u64 + 1) * ml, "the original's attention mirror re-uploaded whole once, after the switch");
     assert_eq!(stats.dsa_rows.get(), rows * dl, "the original's key mirror re-uploaded whole once");
 }
 
 /// The mirror's OWNERSHIP premise, checked: rows already on the device are rewritten in place only by
 /// `Model::rederive_mla_cache`, which resets the state's mirror record, so the next step re-uploads whole. Here the cache's
 /// first committed row is replaced (by row 1) in BOTH models and re-derived; the next tokens must still equal the CPU (a stale mirror
-/// would attend over the old row 0), and the re-upload must be whole (rows: the appended ones plus a whole cache a layer).
+/// would attend over the old row 0), and the re-upload must be whole (rows: a whole cache a layer, `at` rows: every row
+/// is derived on the device, `mla_append`, so nothing else is uploaded).
 #[test]
 fn a_rederived_cache_is_re_uploaded_whole() {
     let cpu = load_model_rooted();
@@ -239,12 +250,15 @@ fn a_rederived_cache_is_re_uploaded_whole() {
                 }
             }
             assert_eq!(changed, 2 * ml, "row 0 changed at every MLA layer of both states");
-            let before: Vec<Vec<i32>> = s2.layers.iter().filter_map(|ls| if let LayerState::Mla(ms) = ls { Some(ms.k_pass[0].clone()) } else { None }).collect();
+            // The premise on the CPU's state: the device's state holds no derived row (they are on the device).
+            let row0 = |st: &State| -> Vec<Vec<i32>> { st.layers.iter().filter_map(|ls| if let LayerState::Mla(ms) = ls { Some(ms.k_pass[0].clone()) } else { None }).collect() };
+            assert!(row0(&s2).iter().all(|r| r.is_empty()), "the device's state holds no derived row before the rederivation");
+            let before = row0(&s1);
             let mut scratch = Sites::new();
             cpu.rederive_mla_cache(&mut s1, &mut scratch);
             dev.rederive_mla_cache(&mut s2, &mut scratch);
-            let after: Vec<Vec<i32>> = s2.layers.iter().filter_map(|ls| if let LayerState::Mla(ms) = ls { Some(ms.k_pass[0].clone()) } else { None }).collect();
-            assert_ne!(before, after, "the seed changed the derived row 0 (the premise is exercised)");
+            assert_ne!(before, row0(&s1), "the seed changed the derived row 0 (the premise is exercised)");
+            assert_eq!(row0(&s1), row0(&s2), "both rederivations give the same row 0");
         }
         let l1 = cpu.step(&mut s1, t, &mut si1);
         let l2 = dev.step(&mut s2, t, &mut si2);
@@ -253,8 +267,9 @@ fn a_rederived_cache_is_re_uploaded_whole() {
     dev.sync_state(&mut s2);
     assert_eq!(s1.serialize(), s2.serialize(), "the final state differs");
     assert_eq!(stats.mla_calls.get(), N as u64 * ml, "every MLA token on the device");
-    // at token `at` each layer's cache holds `at + 1` rows, uploaded whole; every other token appends one
-    assert_eq!(stats.mla_rows.get(), (N as u64 - 1 + at as u64 + 1) * ml, "the rederived caches re-uploaded whole, once");
+    // at token `at` each layer's cache holds `at` rows, uploaded whole; every token's row is derived on the device
+    assert_eq!(stats.mla_rows.get(), at as u64 * ml, "the rederived caches re-uploaded whole, once");
+    assert_eq!(stats.mla_appends.get(), N as u64 * ml, "every row derived on the device");
     // the keys are not rewritten by `rederive_mla_cache`: their mirror only appends
     assert_eq!(stats.dsa_rows.get(), N as u64 * dsa_layers(&cpu) as u64, "the key mirror only appended");
 }
@@ -363,9 +378,10 @@ fn the_hooks_path_reports_the_whole_sites() {
     assert_eq!(LAYER_CALLS.with(|c| c.get()), 0, "the whole-layer step declined with the chain declined");
 }
 
-/// The mirror's GROWTH path (a mirror at least 1 row: capacity 2, then 6, then 14 over the N = 7 tokens),
-/// each growth a whole re-upload into fresh buffers; every token still equal to the CPU. Rows a layer: 1 (token 0), 1,
-/// 3 (grown at 3 rows), 1, 1, 1, 7 (grown at 7 rows) = 15.
+/// The mirror's GROWTH path (a mirror at least 1 row: capacity 2, then 6, then 14 over the N = 7 tokens), each growth
+/// ON the device (the rows held copied into fresh buffers: every row is derived there, `mla_append`, so none is
+/// uploaded); every token still equal to the CPU. The key mirror still grows by whole re-uploads: rows a layer 1
+/// (token 0), 1, 3 (grown at 3 rows), 1, 1, 1, 7 (grown at 7 rows) = 15.
 #[test]
 fn the_mirror_grows_and_stays_equal() {
     let cpu = load_model_rooted();
@@ -384,7 +400,9 @@ fn the_mirror_grows_and_stays_equal() {
     assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
     let ml = mla_layers(&cpu) as u64;
     assert_eq!(stats.mla_calls.get(), N as u64 * ml, "every MLA token on the device");
-    assert_eq!(stats.mla_rows.get(), 15 * ml, "two growths, each a whole re-upload");
+    assert_eq!(stats.mla_rows.get(), 0, "no attention row uploaded");
+    assert_eq!(stats.mla_appends.get(), N as u64 * ml, "every row derived on the device");
+    assert_eq!(stats.mla_grows.get(), 2 * ml, "two growths a layer, on the device");
     assert_eq!(stats.dsa_rows.get(), 15 * dsa_layers(&cpu) as u64, "the key mirror: two growths, each a whole re-upload");
 }
 
@@ -550,3 +568,126 @@ fn boundary_capture_declines_the_device_steps_and_matches_the_cpu() {
 }
 
 
+
+/// The rows `mla_append` leaves on the device only, read by a CPU path: every token still equal to the
+/// CPU (logits, Sites, state), the device's state rebuilt on the host where it must be.
+/// - Token 2 runs with no backend (`without_backend`, a failed device's continuation): its core is the CPU's, which
+///   derives the device-held rows 0 and 1 again first (they hold values after it), and the mirror stays this state's, so
+///   token 3 uploads only the row token 2 derived on the host.
+/// - Before token 5 the backend is released (its mirrors freed): token 5's append and core decline (the device-held rows
+///   3 and 4 are nowhere on the device), the CPU derives them, and token 6 re-uploads the six rows whole.
+/// Per layer: rows derived on the device 0, 1, 3, 4, 6 (5); uploaded 1 (token 3) + 6 (token 6) = 7; cores on the device
+/// all but tokens 2 and 5 (5).
+#[test]
+fn device_held_rows_are_derived_again_for_the_cpu() {
+    let cpu = load_model_rooted();
+    let mut dev = load_model_rooted();
+    let backend = GpuBackend::new(HostDevice::default()).with_layer_step(true);
+    let stats = backend.stats();
+    dev.set_backend(Box::new(backend));
+    let toks = tokens_rooted();
+    let (mut s1, mut s2): (State, State) = (cpu.new_state(), dev.new_state());
+    let (mut si1, mut si2) = (Sites::new(), Sites::new());
+    let held = |st: &State| -> Vec<usize> {
+        st.layers.iter().filter_map(|ls| if let LayerState::Mla(ms) = ls { Some(ms.k_pass.iter().filter(|r| !r.is_empty()).count()) } else { None }).collect()
+    };
+    let ml = mla_layers(&cpu);
+    for (i, &t) in toks[..N].iter().enumerate() {
+        let l1 = cpu.step(&mut s1, t, &mut si1);
+        let l2 = match i {
+            2 => {
+                assert_eq!(held(&s2), vec![0; ml], "token 2: the device's state holds no derived row before the CPU step");
+                dev.sync_state(&mut s2);
+                let l = dev.without_backend(|| dev.step(&mut s2, t, &mut si2));
+                assert_eq!(held(&s2), vec![3; ml], "token 2: the CPU step derived the device-held rows and its own");
+                l
+            }
+            5 => {
+                dev.sync_state(&mut s2);
+                dev.release_backend();
+                let l = dev.step(&mut s2, t, &mut si2);
+                assert_eq!(held(&s2), vec![6; ml], "token 5: after the release the CPU derived every row");
+                l
+            }
+            _ => dev.step(&mut s2, t, &mut si2),
+        };
+        assert_eq!(l1, l2, "token {i}: the logits differ");
+    }
+    dev.sync_state(&mut s2);
+    assert_eq!(s1.serialize(), s2.serialize(), "the final state differs");
+    assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
+    let ml = ml as u64;
+    assert_eq!(stats.mla_appends.get(), 5 * ml, "rows derived on the device: tokens 0, 1, 3, 4, 6");
+    assert_eq!(stats.mla_rows.get(), 7 * ml, "rows uploaded: token 2's at token 3, the six at token 6");
+    assert_eq!(stats.mla_calls.get(), 5 * ml, "cores on the device: all but tokens 2 and 5");
+}
+
+/// A weight fault on an MLA layer's `kv_b_proj`, armed at token 3 to the end. The rows tokens 0..3 left on the device
+/// (`mla_append`) were derived from the unfaulted weights, as the CPU's own rows were at their appends; the CPU core that
+/// runs from token 3 (a fault sends every layer to the host) must derive them again from the UNFAULTED weights. Checked on
+/// the rows themselves: after token 3 the device state's rows 0..3 of layer 3 are the CPU's, and the PREMISE, a faulted
+/// derivation of them (the CPU state's clone rederived under the fault) differs. Every token equal to the CPU.
+#[test]
+fn a_kv_b_fault_mid_run_derives_the_device_rows_unfaulted() {
+    let cpu = load_model_rooted();
+    let mut dev = load_model_rooted();
+    assert_eq!(cpu.cfg.layer_kind(3), kanonic_load::config::LayerKind::Mla, "the premise: layer 3 is an MLA layer");
+    let backend = GpuBackend::new(HostDevice::default()).with_layer_step(true);
+    let stats = backend.stats();
+    dev.set_backend(Box::new(backend));
+    let toks = tokens_rooted();
+    let (mut s1, mut s2): (State, State) = (cpu.new_state(), dev.new_state());
+    let (mut si1, mut si2) = (Sites::new(), Sites::new());
+    let f = WeightFault { tensor: "model.layers.3.self_attn.kv_b_proj.weight".into(), row: 2, col: 3, delta: 9000 };
+    let rows = |st: &State| -> (Vec<Vec<i32>>, Vec<Vec<i32>>) {
+        match &st.layers[3] {
+            LayerState::Mla(ms) => (ms.k_pass[..3].to_vec(), ms.v[..3].to_vec()),
+            _ => unreachable!("layer 3 is an MLA layer"),
+        }
+    };
+    for (i, &t) in toks[..N].iter().enumerate() {
+        if i == 3 {
+            *cpu.fault.borrow_mut() = Some(f.clone());
+            *dev.fault.borrow_mut() = Some(f.clone());
+        }
+        let l1 = cpu.step(&mut s1, t, &mut si1);
+        let l2 = dev.step(&mut s2, t, &mut si2);
+        assert_eq!(l1, l2, "token {i}: the logits differ");
+        if i == 3 {
+            assert!(rows(&s2).0.iter().all(|r| !r.is_empty()), "token 3: the device-held rows were derived on the host");
+            assert_eq!(rows(&s1), rows(&s2), "token 3: the device's rows 0..3 derived again differ from the CPU's appended ones");
+            let mut faulted = s1.clone();
+            cpu.rederive_mla_cache(&mut faulted, &mut Sites::new());
+            assert_ne!(rows(&faulted), rows(&s1), "the premise: the fault changes rows 0..3 when they are derived under it");
+        }
+    }
+    dev.sync_state(&mut s2);
+    assert_eq!(s1.serialize(), s2.serialize(), "the final state differs");
+    assert_eq!(format!("{si1:?}"), format!("{si2:?}"), "the Sites differ");
+    assert_eq!(stats.mla_appends.get(), 3 * mla_layers(&cpu) as u64, "rows derived on the device: tokens 0..3");
+}
+
+/// The CPU path derives again only the rows a device held for the state (its mirror record). An empty row past them was
+/// never derived (a state read from its bytes and not prepared), and stepping it on the CPU still fails, as it did
+/// before `mla_append`: here row 0 of every MLA layer emptied on a CPU state whose mirror record is empty.
+#[test]
+fn an_underived_row_outside_the_mirror_record_is_refused() {
+    let cpu = load_model_rooted();
+    let toks = tokens_rooted();
+    let (mut s, mut si) = (cpu.new_state(), Sites::new());
+    for &t in &toks[..2] {
+        let _ = cpu.step(&mut s, t, &mut si);
+    }
+    let mut emptied = 0;
+    for ls in s.layers.iter_mut() {
+        if let LayerState::Mla(ms) = ls {
+            assert_eq!(ms.mirror.rows, 0, "the premise: no device ever held this state's rows");
+            ms.k_pass[0] = Vec::new();
+            ms.v[0] = Vec::new();
+            emptied += 1;
+        }
+    }
+    assert_eq!(emptied, mla_layers(&cpu), "row 0 emptied at every MLA layer");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu.step(&mut s, toks[2], &mut si)));
+    assert!(r.is_err(), "an underived row outside the mirror record is refused, not derived");
+}

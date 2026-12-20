@@ -283,6 +283,12 @@ pub(crate) fn report_device(name: &str, st: &kanonic_gpu::backend::GpuStats) {
     if st.ffn_chunk_calls.get() > 0 {
         eprintln!("CHUNKED FFN HALVES: {} over {} token-layers", st.ffn_chunk_calls.get(), st.ffn_chunk_tokens.get());
     }
+    if st.mla_appends.get() > 0 {
+        eprintln!(
+            "MLA APPENDS: {} rows derived into the device's mirrors, {} uploaded to them, {} mirrors grown on the device",
+            st.mla_appends.get(), st.mla_rows.get(), st.mla_grows.get()
+        );
+    }
     report_levers(st);
     if let Some(l) = st.fp64_line() {
         eprintln!("{l}");

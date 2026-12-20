@@ -21,9 +21,10 @@ use std::path::Path;
 use std::time::Instant;
 use kanonic_machine::lut::Luts;
 use kanonic_machine::sites::Sites;
-use kanonic_machine::state::P_GRID;
+use kanonic_machine::ops::RawRows;
+use kanonic_machine::state::{MLA_KPASS_GRID, MLA_V_GRID, P_GRID};
 use kanonic_machine::ops::{kf19_scale_q115, RMS_EPS_DEN, RMS_EPS_E_MIN, RMS_OUT_GRID};
-use crate::backend::{af1b_obs_to_sites, bytes_of, dense_batch, k8_obs_to_sites, k9_obs_to_sites, vec_of, Af1Obs, Buf, CudaDevice, Device, K2mParts, K3pdaItem,
+use crate::backend::{af1b_obs_to_sites, bytes_of, dense_batch, k8_obs_to_sites, k9_obs_to_sites, kv_obs_to_sites, vec_of, Af1Obs, Buf, CudaDevice, Device, K2mParts, K3pdaItem,
                      KdaPrepBufs, KdaPrepConsts, MidPasses, MidWork, Strided, K9_OBS, MID_STATS};
 use crate::vectors::{read, read_af1b, Af1Batch, In, Record, K1, K2, K3};
 
@@ -59,13 +60,14 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 46] = [
+pub const PINS: [(&str, &str, u64); 47] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
     ("exact", "K2M", 1_748),
     ("exact", "K2F", 1_748),
     ("exact", "K2FR", 1_748),
+    ("exact", "K22", 3_496),
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
     ("exact", "K3PDA8", 2_432),
@@ -444,6 +446,49 @@ fn k2_record<D: Device>(r: &Run<D>, i: usize, v: &K2) -> Result<(), String> {
         };
         r.same("K2FR", i, "saturations", &[sat as i128], &[v.sat as i128]).map_err(at)?;
         r.compared("K2FR", 1);
+    }
+    kv_record(r, i, v, d, g)
+}
+
+/// K22 (the MLA cache's fixed-base stores) on a K2 record's dots and grids, as one head of k values and v values split at
+/// half, and as one head of k values alone (the v maximum's word must stay 0), at every block count of [`MULTI_G`]: every
+/// value, the wide copy, and the four words, held to the machine's own store (`Model::store_kv`, the append's: its
+/// values and its Sites).
+fn kv_record<D: Device>(r: &Run<D>, i: usize, v: &K2, d: Buf, g: Buf) -> Result<(), String> {
+    let n = v.dots.len();
+    for (dn, dvh) in [(n - n / 2, n / 2), (n, 0)] {
+        let kv = RawRows { dots: v.dots.clone(), grids: v.grids.clone() };
+        let mut want_sites = Sites::new();
+        let (wk, wv) = kanonic_machine::model::Model::store_kv(&kv, 1, dn, dvh, &mut want_sites, true);
+        let want_wide: Vec<i64> = wk.iter().map(|&x| x as i64).collect();
+        for blocks in MULTI_G {
+            let at = |e: String| format!("{e} (at {blocks} blocks, {dn} + {dvh})");
+            let (ok_, ov, ow, words) = (r.zeros(4 * dn), r.zeros(4 * dvh), r.zeros(8 * dn), r.zeros(32));
+            let sites = r.dev.kv_store(d, g, 1, dn, dvh, MLA_KPASS_GRID, MLA_V_GRID, ok_, ov, ow, blocks, words);
+            r.dev.sync();
+            r.same("K22", i, "k value", &r.get::<i32>(ok_, dn), &wk).map_err(at)?;
+            if dvh > 0 {
+                r.same("K22", i, "v value", &r.get::<i32>(ov, dvh), &wv).map_err(at)?;
+            }
+            r.same("K22", i, "wide k value", &r.get::<i64>(ow, dn), &want_wide).map_err(at)?;
+            let got = match sites {
+                Some(s) => s,
+                None => {
+                    let w = r.get::<u64>(words, 4);
+                    if dvh == 0 {
+                        r.same("K22", i, "v maximum's word (no v value)", &[w[1] as i128], &[0]).map_err(at)?;
+                    }
+                    let mut s = Sites::new();
+                    kv_obs_to_sites(&w, dn > 0, dvh > 0, &mut s);
+                    s
+                }
+            };
+            let (gs, ws) = (format!("{got:?}"), format!("{want_sites:?}"));
+            if gs != ws {
+                return Err(at(format!("{}: kernel K22, record {i}: the device's observation {gs}, the machine's {ws}", r.set)));
+            }
+            r.compared("K22", 1);
+        }
     }
     Ok(())
 }
