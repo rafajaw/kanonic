@@ -222,7 +222,7 @@ fn set_device(a: &BTreeMap<String, String>, model: &mut kanonic_machine::model::
 /// Every flag the decision claim reads, besides the machine pair: its per-mode allowlist.
 /// `start-state` and `accepted-starts` are read by `honest`'s helpers; `gpu` and `gpu-test-vectors` by [`set_device`],
 /// with the device flags.
-const DECISION_FLAGS: &[&str] = &["accepted-starts", "gpu", "gpu-devices", "gpu-shard", "gpu-test-vectors", "nonce", "options", "posts", "prompt", "start-state", "state-commit-interval", "temp", "tokens", "trenches-dir"];
+const DECISION_FLAGS: &[&str] = &["accepted-starts", "gpu", "gpu-devices", "gpu-shard", "gpu-w2-placed", "gpu-test-vectors", "nonce", "options", "posts", "prompt", "start-state", "state-commit-interval", "temp", "tokens", "trenches-dir"];
 
 /// The DECISION claim (spec §8.8): a prompt-only run, the score at its last pass, and the posts an operator publishes —
 /// post 0 the decision request, then the prompt-only trenches, then the last post carrying the score. A different
@@ -400,7 +400,7 @@ pub fn main() {
     let a = args();
     // An unread flag is REFUSED (the lying ones are unknown to the release binary). The machine is named by
     // --model, --commitment and --model-root (no default).
-    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["accepted-starts", "check-every", "draft", "draft-tokens", "generate", "gpu", "gpu-devices", "gpu-shard", "gpu-test-vectors", "snapshot-every", "max-output-tokens", "nonce", "options", "posts", "positions", "prefill", "prompt", "save-final-state", "seed-fraud", "sites-digest", "start-state", "state-commit-interval", "snapshots-dir", "temp", "timing", "tokens", "top-p", "trenches-dir"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat()), "kanonic claim");
+    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["accepted-starts", "check-every", "draft", "draft-tokens", "generate", "gpu", "gpu-devices", "gpu-shard", "gpu-w2-placed", "gpu-test-vectors", "snapshot-every", "max-output-tokens", "nonce", "options", "posts", "positions", "prefill", "prompt", "save-final-state", "seed-fraud", "sites-digest", "start-state", "state-commit-interval", "snapshots-dir", "temp", "timing", "tokens", "top-p", "trenches-dir"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat()), "kanonic claim");
     crate::apply_run_flags(&a, "kanonic claim");
     super::gpu::refuse_vectors_without_a_ptx(&a, "kanonic claim");
     super::gpu::require_vectors_with_a_ptx(&a, "kanonic claim");

@@ -919,6 +919,9 @@ pub(crate) struct ExpertRoute {
     k: usize,
     errs: Buf,
     cards: Vec<Buf>,
+    /// With w2 placed (`with_w2_placed`): each card's table of the WHOLE w2 it holds (its other entries zero); empty
+    /// when w2 is striped by rows like w1 and w3.
+    placed: Vec<Buf>,
 }
 
 /// The normed input of a whole KDA attention: the host's, or one already on the device (values, base).
@@ -2457,6 +2460,9 @@ pub struct GpuStats {
     pub k3pdam_items: Cell<u64>,
     /// Expert batches launched from the router's ids on the device (K3PDAS: no mid-layer read).
     pub k3pdas_calls: Cell<u64>,
+    /// With w2 placed: the slots whose w2 ran on a placement, and those served by a second placement.
+    pub w2_placed_slots: Cell<u64>,
+    pub w2_second_slots: Cell<u64>,
     /// Dense products split by rows over a sharded backend's cards ([`GpuBackend::with_shards`]).
     pub shard_products: Cell<u64>,
     /// Routed expert batches split by rows over a sharded backend's cards.
@@ -2666,6 +2672,11 @@ pub struct GpuBackend<D: Device> {
     shard_exp: RefCell<HashMap<(String, usize), (Buf, Buf, bool, usize, usize)>>,
     /// Each MoE layer's per-card expert tables (by its prefix), with the uploads counted when last looked at.
     shard_tables: RefCell<HashMap<String, (Option<(ExpertTable, Vec<Buf>)>, u64)>>,
+    /// w2 PLACED whole on the cards instead of striped by rows: the experts given a second placement;
+    /// `None`: striped. Each MoE layer's per-card placed tables, and the home card's scratch for its own slots.
+    w2_twice: Option<std::collections::BTreeSet<usize>>,
+    placed_tables: RefCell<HashMap<String, Vec<Buf>>>,
+    w2p: RefCell<[Scratch; 6]>,
     epoch: Cell<u64>,
     /// The FP64 route (cuBLAS), when `--gpu-fp64 1` (`GpuOptions::fp64`) and the device has it; and its one-time self-test verdict.
     fp64: Option<crate::cublas::Cublas>,
@@ -2947,6 +2958,9 @@ impl<D: Device> GpuBackend<D> {
             shard_scratch: RefCell::new(Vec::new()),
             shard_exp: RefCell::new(HashMap::new()),
             shard_tables: RefCell::new(HashMap::new()),
+            w2_twice: None,
+            placed_tables: RefCell::new(HashMap::new()),
+            w2p: RefCell::new(std::array::from_fn(|_| Scratch::default())),
             epoch: Cell::new(0),
             tables: RefCell::new(None),
             mid: RefCell::new(Default::default()),
@@ -4659,6 +4673,16 @@ impl<D: Device> GpuBackend<D> {
                 }
             }
         }
+        for (_, cards) in self.placed_tables.borrow_mut().drain() {
+            for (c, b) in cards.into_iter().enumerate() {
+                if c == 0 {
+                    dev.free(b);
+                } else {
+                    self.shards[c - 1].free(b);
+                }
+            }
+        }
+        release_scratch(dev, &mut self.w2p.borrow_mut()[..]);
         for (_, (t, _)) in self.shard_tables.borrow_mut().drain() {
             if let Some((_, cards)) = t {
                 for (c, b) in cards.into_iter().enumerate() {
@@ -4946,6 +4970,21 @@ impl<D: Device> GpuBackend<D> {
     /// - The chunked step is turned off: every token takes the one-token step, whose FFN products are the sharded ones.
     /// - Peer access is enabled where the cards allow it. Then every card's copies are tested both ways, a 1-D and a
     ///   2-D pattern home → card → home: a copy that does not bring the pattern back refuses the cards (`Err`).
+    /// w2 placed WHOLE on the cards instead of striped by rows: expert e's on card e mod N, and on a second
+    /// card (N / 2 further) for each expert `twice` names. A selected expert's w2 batch runs on one of its placements, the
+    /// less loaded so far in the token's slot order. Only with shards (`with_shards`); every row slice stays loaded.
+    pub fn with_w2_placed(mut self, twice: &[usize]) -> GpuBackend<D> {
+        self.w2_twice = Some(twice.iter().copied().collect());
+        self
+    }
+
+    /// Expert `e`'s w2 placements over the `n` cards: the primary, and a second for an expert `w2_twice` names.
+    fn w2_homes(&self, e: usize, n: usize) -> (usize, Option<usize>) {
+        let a = e % n;
+        let second = self.w2_twice.as_ref().filter(|t| t.contains(&e) && n > 1).map(|_| (a + (n / 2).max(1)) % n);
+        (a, second.filter(|&b| b != a))
+    }
+
     pub fn with_shards(mut self, devices: Vec<D>) -> Result<GpuBackend<D>, String> {
         for d in &devices {
             self.dev.enable_peer(d);
@@ -5030,6 +5069,60 @@ impl<D: Device> GpuBackend<D> {
                 }
             }
         }
+    }
+
+    /// With w2 placed: layer `mpre`'s whole w2 on each card that holds it (under `name#whole`), fetched by name.
+    fn place_w2_layer(&self, mpre: &str, num_experts: usize, fetch: &dyn Fn(&str) -> Rc<Mxfp4Tensor>) {
+        let n = self.shards.len() + 1;
+        for e in 0..num_experts {
+            let name = format!("{mpre}experts.{e}.w2.weight");
+            let (a, b) = self.w2_homes(e, n);
+            for c in std::iter::once(a).chain(b) {
+                let key = format!("{name}#whole");
+                if !self.shard_exp.borrow().contains_key(&(key.clone(), c)) {
+                    let t = fetch(&name);
+                    self.shard_mxfp4(c, &key, &t, 0, t.rows);
+                }
+            }
+        }
+    }
+
+    /// With w2 placed: each card's table of layer `mpre`'s w2 placements (the [`ExpertTable`] layout; an expert's w2
+    /// entry its whole w2 on the cards holding it, zero elsewhere, and every w1 / w3 entry zero), built once every
+    /// placement is resident.
+    fn get_placed_w2_tables(&self, mpre: &str, num_experts: usize) -> Option<Vec<Buf>> {
+        self.w2_twice.as_ref()?;
+        if let Some(t) = self.placed_tables.borrow().get(mpre) {
+            return Some(t.clone());
+        }
+        let n = self.shards.len() + 1;
+        let mut words: Vec<Vec<u64>> = vec![vec![0u64; 9 * num_experts]; n];
+        {
+            let res = self.shard_exp.borrow();
+            for e in 0..num_experts {
+                let (a, b) = self.w2_homes(e, n);
+                for c in std::iter::once(a).chain(b) {
+                    let &(codes, scales, packed, _, _) = res.get(&(format!("{mpre}experts.{e}.w2.weight#whole"), c))?;
+                    words[c][3 * (3 * e + 2)..3 * (3 * e + 2) + 3].copy_from_slice(&[codes, scales, u64::from(packed)]);
+                }
+            }
+        }
+        let bufs: Vec<Buf> = words
+            .iter()
+            .enumerate()
+            .map(|(c, w)| {
+                if c == 0 {
+                    self.upload(bytes_of(w))
+                } else {
+                    let d = &self.shards[c - 1];
+                    let b = d.alloc(8 * w.len());
+                    d.write(b, bytes_of(w));
+                    b
+                }
+            })
+            .collect();
+        self.placed_tables.borrow_mut().insert(mpre.to_string(), bufs.clone());
+        Some(bufs)
     }
 
     /// Card c's resident slice of the expert tensor `name` (its rows r0..r1): codes (packed when the tensor is, else
@@ -5133,6 +5226,10 @@ impl<D: Device> GpuBackend<D> {
                     spread: Buf, hits: Buf, card_align: &mut Vec<(u32, u64)>) {
         self.stats.k3pdas_calls.set(self.stats.k3pdas_calls.get() + 1);
         let [pl, ah, xs] = ins;
+        if which == 1 && !rt.placed.is_empty() {
+            self.routed_w2_placed(rt, e, rows, cols, ins, dots, eacc, spread, hits, card_align);
+            return;
+        }
         if rt.cards.is_empty() {
             self.dev.k3pda_sel(rt.t.table, rt.sel, e, rt.t.n_experts, which, rows, cols, rows, pl, ah, xs, dots, eacc, spread, hits, rt.errs);
             return;
@@ -5170,6 +5267,96 @@ impl<D: Device> GpuBackend<D> {
             for o in 0..if which == 0 { 2 } else { 1 } {
                 self.dev.copy2d_from(dots[o] + (8 * r0) as Buf, 8 * rows, d, cd[o], 8 * w, 8 * w, e);
                 self.dev.copy2d_from(eacc[o] + (4 * r0) as Buf, 4 * rows, d, ce[o], 4 * w, 4 * w, e);
+            }
+            let wv = d.read(words, 24);
+            card_align.push((u32::from_le_bytes(wv[0..4].try_into().unwrap()), u64::from_le_bytes(wv[8..16].try_into().unwrap())));
+            if i32::from_le_bytes(wv[16..20].try_into().unwrap()) != 0 {
+                self.dev.write(rt.errs, &1i32.to_le_bytes());
+            }
+        }
+        self.stats.shard_expert_batches.set(self.stats.shard_expert_batches.get() + 1);
+    }
+
+    /// The w2 batch with w2 placed: the router's ids read here (the sharded batch has just synchronized
+    /// for its copies anyway), each slot given to one of its expert's w2 placements (the less loaded so far, slots in
+    /// order; ties to the primary), and on each card one K3PDAS over its slots in slot order, its whole w2 from its placed
+    /// table, the slots' activations copied to it compactly. Each slot's dots and grids are copied back into its router
+    /// slot here; the cards' alignment words come back in `card_align` (the home card's into `spread` / `hits`); an id
+    /// out of range raises the route's error word and runs nothing for that slot, as K3PDAS's own check does.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_w2_placed(&self, rt: &ExpertRoute, e: usize, rows: usize, cols: usize, ins: [Buf; 3], dots: [Buf; 2], eacc: [Buf; 2],
+                        spread: Buf, hits: Buf, card_align: &mut Vec<(u32, u64)>) {
+        let [pl, ah, xs] = ins;
+        let n = self.shards.len() + 1;
+        self.dev.sync();
+        let sel: Vec<i32> = vec_of(&self.dev.read(rt.sel, 4 * e));
+        let mut load = vec![0usize; n];
+        let mut assign: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (slot, &id) in sel.iter().enumerate() {
+            if id < 0 || id as usize >= rt.t.n_experts {
+                self.dev.write(rt.errs, &1i32.to_le_bytes());
+                continue;
+            }
+            let (a, b) = self.w2_homes(id as usize, n);
+            let c = match b {
+                Some(b) if load[b] < load[a] => {
+                    self.stats.w2_second_slots.set(self.stats.w2_second_slots.get() + 1);
+                    b
+                }
+                _ => a,
+            };
+            load[c] += 1;
+            assign[c].push(slot);
+            self.stats.w2_placed_slots.set(self.stats.w2_placed_slots.get() + 1);
+        }
+        // A slot's activation: its planes (3·cols bytes), values (4·cols), scales (2·cols / 32).
+        let (plb, ahb, xsb) = (3 * cols, 4 * cols, 2 * (cols / 32));
+        let mut pend = Vec::new();
+        for (c, slots) in assign.iter().enumerate() {
+            let k = slots.len();
+            if k == 0 {
+                continue;
+            }
+            let ids: Vec<i32> = slots.iter().map(|&s| sel[s]).collect();
+            if c == 0 {
+                let mut sc = self.w2p.borrow_mut();
+                let (pc, ac, xc, ic) = (sc[0].get(&self.dev, &self.retired, plb * k), sc[1].get(&self.dev, &self.retired, ahb * k),
+                                        sc[2].get(&self.dev, &self.retired, xsb * k), sc[3].get(&self.dev, &self.retired, 4 * k));
+                let (d0, e0) = (sc[4].get(&self.dev, &self.retired, 8 * rows * k), sc[5].get(&self.dev, &self.retired, 4 * rows * k));
+                drop(sc);
+                self.dev.write(ic, bytes_of(&ids));
+                for (j, &s) in slots.iter().enumerate() {
+                    self.dev.copy(pc + (plb * j) as Buf, pl + (plb * s) as Buf, plb);
+                    self.dev.copy(ac + (ahb * j) as Buf, ah + (ahb * s) as Buf, ahb);
+                    self.dev.copy(xc + (xsb * j) as Buf, xs + (xsb * s) as Buf, xsb);
+                }
+                self.dev.k3pda_sel(rt.placed[0], ic, k, rt.t.n_experts, 1, rows, cols, rows, pc, ac, xc, [d0, d0], [e0, e0], spread, hits, rt.errs);
+                for (j, &s) in slots.iter().enumerate() {
+                    self.dev.copy(dots[0] + (8 * rows * s) as Buf, d0 + (8 * rows * j) as Buf, 8 * rows);
+                    self.dev.copy(eacc[0] + (4 * rows * s) as Buf, e0 + (4 * rows * j) as Buf, 4 * rows);
+                }
+                continue;
+            }
+            let d = &self.shards[c - 1];
+            let buf = |i: usize, bytes: usize| self.shard_scratch.borrow_mut()[c - 1][i].get(d, &self.retired, bytes);
+            let (pc, ac, xc, ic) = (buf(2, plb * k), buf(3, ahb * k), buf(4, xsb * k), buf(5, 4 * k));
+            let (d0, e0, words) = (buf(6, 8 * rows * k), buf(8, 4 * rows * k), buf(10, 24));
+            d.write(words, &[0u8; 24]);
+            d.write(ic, bytes_of(&ids));
+            for (j, &s) in slots.iter().enumerate() {
+                d.copy_from(pc + (plb * j) as Buf, &self.dev, pl + (plb * s) as Buf, plb);
+                d.copy_from(ac + (ahb * j) as Buf, &self.dev, ah + (ahb * s) as Buf, ahb);
+                d.copy_from(xc + (xsb * j) as Buf, &self.dev, xs + (xsb * s) as Buf, xsb);
+            }
+            d.k3pda_sel(rt.placed[c], ic, k, rt.t.n_experts, 1, rows, cols, rows, pc, ac, xc, [d0, d0], [e0, e0], words, words + 8, words + 16);
+            pend.push((c, d0, e0, words));
+        }
+        for (c, d0, e0, words) in pend {
+            let d = &self.shards[c - 1];
+            d.sync();
+            for (j, &s) in assign[c].iter().enumerate() {
+                self.dev.copy_from(dots[0] + (8 * rows * s) as Buf, d, d0 + (8 * rows * j) as Buf, 8 * rows);
+                self.dev.copy_from(eacc[0] + (4 * rows * s) as Buf, d, e0 + (4 * rows * j) as Buf, 4 * rows);
             }
             let wv = d.read(words, 24);
             card_align.push((u32::from_le_bytes(wv[0..4].try_into().unwrap()), u64::from_le_bytes(wv[8..16].try_into().unwrap())));
@@ -6511,7 +6698,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             // (an id out of range sets the router's error word). Otherwise the ONE mid-layer read, so the host binds the
             // experts' resident buffers by name.
             route = if self.shards.is_empty() {
-                self.get_expert_table(&mpre, num_experts).map(|t| ExpertRoute { t, sel, k: top_k, errs: ob(23), cards: Vec::new() })
+                self.get_expert_table(&mpre, num_experts).map(|t| ExpertRoute { t, sel, k: top_k, errs: ob(23), cards: Vec::new(), placed: Vec::new() })
             } else {
                 // Sharded: the layer's experts are sliced to the cards at its first MoE step (fetched by name), so
                 // every step routes sharded and no expert is ever whole on the home card.
@@ -6520,7 +6707,19 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
                         self.shard_preload_layer(&mpre, num_experts, expert);
                         self.get_shard_expert_tables(&mpre, num_experts)
                     })
-                    .map(|(t, cards)| ExpertRoute { t, sel, k: top_k, errs: ob(23), cards })
+                    .map(|(t, cards)| {
+                        let placed = if self.w2_twice.is_some() {
+                            self.get_placed_w2_tables(&mpre, num_experts)
+                                .or_else(|| {
+                                    self.place_w2_layer(&mpre, num_experts, expert);
+                                    self.get_placed_w2_tables(&mpre, num_experts)
+                                })
+                                .expect("GPU backend: every w2 placement uploaded")
+                        } else {
+                            Vec::new()
+                        };
+                        ExpertRoute { t, sel, k: top_k, errs: ob(23), cards, placed }
+                    })
             };
             sel_v = if route.is_some() {
                 Vec::new()

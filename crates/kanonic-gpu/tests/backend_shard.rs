@@ -15,16 +15,27 @@ struct Counts {
     expert_batches: u64,
     k3pdam_calls: u64,
     held: Vec<usize>,
+    w2_placed: u64,
+    w2_second: u64,
 }
 
 /// The CPU against a backend sharded over `cards` host devices, one token at a time over the fixture's first `n`;
 /// with `preload`, every routed expert of every layer is sliced to the cards first (so the experts route sharded).
 fn run_sharded(cards: usize, n: usize, preload: bool) -> Counts {
+    run_sharded_w2(cards, n, preload, None)
+}
+
+/// [`run_sharded`] with w2 placed whole on the cards (`with_w2_placed`) when `twice` is given: the experts
+/// it names have a second placement.
+fn run_sharded_w2(cards: usize, n: usize, preload: bool, twice: Option<&[usize]>) -> Counts {
     let cpu = load_model_rooted();
     let mut dev = load_model_rooted();
     let extra: Vec<HostDevice> = (1..cards).map(|_| HostDevice::default()).collect();
     let mems: Vec<_> = extra.iter().map(|d| d.memory()).collect();
-    let backend = GpuBackend::new(HostDevice::default()).with_layer_step(true).with_shards(extra).expect("the cards' copies");
+    let mut backend = GpuBackend::new(HostDevice::default()).with_layer_step(true).with_shards(extra).expect("the cards' copies");
+    if let Some(t) = twice {
+        backend = backend.with_w2_placed(t);
+    }
     let stats = backend.stats();
     dev.set_backend(Box::new(backend));
     if preload {
@@ -58,6 +69,33 @@ fn run_sharded(cards: usize, n: usize, preload: bool) -> Counts {
         expert_batches: stats.shard_expert_batches.get(),
         k3pdam_calls: stats.k3pdam_calls.get(),
         held: mems.iter().map(|m| m.live.get()).collect(),
+        w2_placed: stats.w2_placed_slots.get(),
+        w2_second: stats.w2_second_slots.get(),
+    }
+}
+
+/// **w2 placed whole on the cards** (the alternative to striping it): w1 and w3 striped by rows as before,
+/// each selected expert's w2 batch run on a card holding its whole w2, its output copied back into its router slot.
+/// Still the machine's run at 2, 3 and 8 cards, with no second placement, with a few experts given one, and with every
+/// expert given one (then the second placements serve slots at 2 and 3 cards: the less loaded copy is taken).
+#[test]
+fn the_w2_placed_over_cards_equals_the_cpu() {
+    let experts = load_model_rooted().cfg.num_experts;
+    let all: Vec<usize> = (0..experts).collect();
+    for cards in [2usize, 3, 8] {
+        for (what, twice) in [("none twice", &[][..]), ("a few twice", &[0usize, 1, 2, 5][..]), ("all twice", &all[..])] {
+            let r = run_sharded_w2(cards, 5, true, Some(twice));
+            assert!(r.w2_placed > 0, "the premise: the w2 batches ran placed ({cards} cards, {what})");
+            if what == "none twice" {
+                assert_eq!(r.w2_second, 0, "no second placement to serve a slot ({cards} cards)");
+            }
+            // At 8 cards a token's few slots rarely meet on a primary, and ties go to the primary, so no second copy
+            // is needed there; at 2 and 3 cards they meet.
+            if what == "all twice" && cards < 8 {
+                assert!(r.w2_second > 0, "the second placements served slots ({cards} cards, {what})");
+            }
+            eprintln!("{cards} cards, {what}: {} slots placed, {} on a second placement", r.w2_placed, r.w2_second);
+        }
     }
 }
 

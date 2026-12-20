@@ -176,8 +176,8 @@ ruling, and an honest claim defended by replay alone.
 **The GPU engine on a host device** (`kanonic claim --gpu host`): a Rust host device that calls the machine's CPU
 functions for the heavy products gives posts and kept digests byte-identical to the CPU machine's, on the fixture
 (`--test start_roots`), and so do 2, 3 and 8 host devices splitting the model by layers (`--gpu-devices N`) or its
-products by rows (`--gpu-shard N`; `--test check_tokens`). The engine's C kernels are exercised separately by the
-opt-in emulation tests.
+products by rows (`--gpu-shard N`, and on 3 with each expert's w2 placed whole, `--gpu-w2-placed`;
+`--test check_tokens`). The engine's C kernels are exercised separately by the opt-in emulation tests.
 
 **The qualification a card passes before it serves** (`kanonic_gpu::qualify`; `docs/limits.md`), on this tree, has run on
 the host device: the nine vector sets the machine writes are the compiled manifest's, and so are the nine files the tree

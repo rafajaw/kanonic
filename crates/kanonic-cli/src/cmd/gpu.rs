@@ -61,6 +61,31 @@ pub(crate) const DEVICES_FLAG: &str = "gpu-devices";
 /// or `--gpu-expert-budget-mb`.
 pub(crate) const SHARD_FLAG: &str = "gpu-shard";
 
+/// `--gpu-w2-placed LIST` (with `--gpu-shard N`, N of 2 or more): every routed expert's w2 placed WHOLE on the cards
+/// (`kanonic_gpu::backend::GpuBackend::with_w2_placed`) instead of split by rows; LIST the experts given a second
+/// placement, comma-separated ids, or `none`.
+pub(crate) const W2_FLAG: &str = "gpu-w2-placed";
+
+/// The experts `--gpu-w2-placed` gives a second placement; `None` when the flag is absent. Refused without
+/// `--gpu-shard N` of 2 or more, and on a LIST that is neither `none` nor ids.
+fn get_w2_placed(a: &BTreeMap<String, String>, tool: &str, shards: usize) -> Option<Vec<usize>> {
+    let v = a.get(W2_FLAG)?;
+    if shards < 2 {
+        eprintln!("{tool}: --{W2_FLAG} needs --{SHARD_FLAG} N with N of 2 or more (the cards it places w2 on)");
+        std::process::exit(2);
+    }
+    if v == "none" {
+        return Some(Vec::new());
+    }
+    match v.split(',').map(|x| x.trim().parse::<usize>()).collect::<Result<Vec<usize>, _>>() {
+        Ok(ids) => Some(ids),
+        Err(_) => {
+            eprintln!("{tool}: --{W2_FLAG} `{v}` is neither `none` nor expert ids, comma-separated");
+            std::process::exit(2)
+        }
+    }
+}
+
 /// The count `--gpu-devices` gives (1 when absent); a count that is not 1 or more, or the flag without `--gpu`, stops
 /// the command (exit 2).
 fn get_device_count(a: &BTreeMap<String, String>, tool: &str) -> usize {
@@ -89,10 +114,14 @@ fn get_card_count(a: &BTreeMap<String, String>, tool: &str, flag: &str) -> usize
 fn assemble_sharded<D: kanonic_gpu::backend::Device + 'static>(
     home: kanonic_gpu::backend::GpuBackend<D>,
     extra: Vec<D>,
+    w2_twice: Option<&[usize]>,
 ) -> Result<(Box<dyn kanonic_machine::model::MatmulBackend>, Device), String> {
     let n = extra.len() + 1;
     let name = home.device_name();
-    let b = home.with_shards(extra)?;
+    let mut b = home.with_shards(extra)?;
+    if let Some(t) = w2_twice {
+        b = b.with_w2_placed(t);
+    }
     let d = Device { devices: vec![(format!("{name} (the home card of {n}, the FFN products split by rows)"), b.stats())] };
     Ok((Box::new(b), d))
 }
@@ -142,11 +171,12 @@ pub(crate) fn build_backend(
         eprintln!("{tool}: --{SHARD_FLAG} and --gpu-expert-budget-mb do not go together: give one");
         std::process::exit(2);
     }
+    let w2 = get_w2_placed(a, tool, s);
     let gpu = a.get("gpu")?;
     if s > 1 {
         return Some(if gpu == "host" {
             let home = kanonic_gpu::backend::GpuBackend::build(host_device(), gpu_options(a, tool));
-            assemble_sharded(home, (1..s).map(|_| host_device()).collect())
+            assemble_sharded(home, (1..s).map(|_| host_device()).collect(), w2.as_deref())
         } else {
             let mut cards = Vec::with_capacity(s);
             for i in 0..s {
@@ -157,7 +187,7 @@ pub(crate) fn build_backend(
             }
             let extra = cards.split_off(1);
             let home = kanonic_gpu::backend::GpuBackend::build(cards.pop().expect("card 0"), gpu_options(a, tool));
-            assemble_sharded(home, extra)
+            assemble_sharded(home, extra, w2.as_deref())
         });
     }
     if n > layers {
@@ -288,6 +318,9 @@ pub(crate) fn report_device(name: &str, st: &kanonic_gpu::backend::GpuStats) {
             "MLA APPENDS: {} rows derived into the device's mirrors, {} uploaded to them, {} mirrors grown on the device",
             st.mla_appends.get(), st.mla_rows.get(), st.mla_grows.get()
         );
+    }
+    if st.w2_placed_slots.get() > 0 {
+        eprintln!("W2 PLACED: {} expert slots ran their w2 on a placement, {} of them on a second one", st.w2_placed_slots.get(), st.w2_second_slots.get());
     }
     if st.leaf_hashes.get() > 0 {
         eprintln!("STATE LEAVES: {} KDA head leaves hashed on the device (the states left there at a commit)", st.leaf_hashes.get());

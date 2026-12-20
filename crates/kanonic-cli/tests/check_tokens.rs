@@ -359,6 +359,32 @@ fn posts_bytes(posts: &str) -> Vec<(String, Vec<u8>)> {
     v
 }
 
+/// **w2 placed whole on the cards** (`--gpu-w2-placed`): a token claim on 3 host devices with w2 placed and
+/// a few experts given a second placement is the CPU's posts byte for byte; the flag without `--gpu-shard N` (N of 2 or
+/// more) and a LIST that is not ids are refused before anything runs.
+#[test]
+fn a_claim_with_w2_placed_on_the_cards_is_the_cpus() {
+    let dir = fresh("w2-placed");
+    let honest = claim(&dir, "honest", None);
+    let (prompt, generate) = (INPUT.to_string(), DRAWN.to_string());
+    let placed = format!("{dir}/placed");
+    let args = ["claim", "--prompt", &prompt, "--generate", &generate, "--temp", "1.0", "--top-p", "0.9", "--state-commit-interval", "4",
+                "--posts", &placed, "--gpu", "host", "--gpu-shard", "3", "--gpu-w2-placed", "0,1,2"];
+    let (rc, out, err) = kanonic(&args);
+    assert_eq!(rc, 0, "the claim with w2 placed is published: {out}{err}");
+    assert_eq!(posts_bytes(&placed), posts_bytes(&honest), "the claim with w2 placed is not the CPU's posts");
+    let slots: u64 = line(&err, "W2 PLACED: ").trim_start_matches("W2 PLACED: ").split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    assert!(slots > 0, "the premise: the claim's w2 batches ran placed ({})", line(&err, "W2 PLACED: "));
+    let refused = |extra: &[&str], want: &str| {
+        let mut a = vec!["check-tokens", "--posts", honest.as_str(), "--gpu", "host"];
+        a.extend(extra);
+        let (rc, out, err) = kanonic(&a);
+        assert!(rc == 2 && err.contains(want), "refused with `{want}`: exit {rc} {out}{err}");
+    };
+    refused(&["--gpu-w2-placed", "none"], "needs --gpu-shard N with N of 2 or more");
+    refused(&["--gpu-shard", "2", "--gpu-w2-placed", "x,1"], "is neither `none` nor expert ids");
+}
+
 /// **A commit every token on the device**: at `--state-commit-interval 1` a token claim on the host
 /// device is the CPU's posts byte for byte, with the KDA heads hashed where the states are at its commits
 /// (`STATE LEAVES:`), the states left on the device and only the windows brought back. The commits where the rebuilt-root
