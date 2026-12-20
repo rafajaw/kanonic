@@ -24,7 +24,8 @@ use kanonic_machine::sites::Sites;
 use kanonic_machine::ops::RawRows;
 use kanonic_machine::state::{MLA_KPASS_GRID, MLA_V_GRID, P_GRID};
 use kanonic_machine::ops::{kf19_scale_q115, RMS_EPS_DEN, RMS_EPS_E_MIN, RMS_OUT_GRID};
-use crate::backend::{af1b_obs_to_sites, bytes_of, dense_batch, k8_obs_to_sites, k9_obs_to_sites, kv_obs_to_sites, vec_of, Af1Obs, Buf, CudaDevice, Device, K2mParts, K3pdaItem,
+use crate::backend::{af1b_obs_to_sites, bytes_of, cache_row_obs_to_sites, dense_batch, gate_obs_to_sites, k8_obs_to_sites, k9_obs_to_sites,
+                     kv_obs_to_sites, vec_of, Af1Obs, Buf, CudaDevice, Device, K2mParts, K3pdaItem,
                      KdaPrepBufs, KdaPrepConsts, MidPasses, MidWork, Strided, K9_OBS, MID_STATS};
 use crate::vectors::{read, read_af1b, Af1Batch, In, Record, K1, K2, K3};
 
@@ -60,7 +61,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 47] = [
+pub const PINS: [(&str, &str, u64); 49] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -68,6 +69,7 @@ pub const PINS: [(&str, &str, u64); 47] = [
     ("exact", "K2F", 1_748),
     ("exact", "K2FR", 1_748),
     ("exact", "K22", 3_496),
+    ("exact", "K22C", 1_568),
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
     ("exact", "K3PDA8", 2_432),
@@ -107,6 +109,7 @@ pub const PINS: [(&str, &str, u64); 47] = [
     ("moe", "K16", 4),
     ("moe", "K16B", 32),
     ("mla", "K18", 8),
+    ("mla", "K23", 32),
     ("dsa", "K19", 10_301),
 ];
 
@@ -488,6 +491,36 @@ fn kv_record<D: Device>(r: &Run<D>, i: usize, v: &K2, d: Buf, g: Buf) -> Result<
                 return Err(at(format!("{}: kernel K22, record {i}: the device's observation {gs}, the machine's {ws}", r.set)));
             }
             r.compared("K22", 1);
+        }
+        if dvh == 0 {
+            continue;
+        }
+        // The cache row's form of the same split (c_kv | k_rot on the cache grid): held to `Model::store_cache_row`.
+        let mut want_sites = Sites::new();
+        let (wc, wr) = kanonic_machine::model::Model::store_cache_row(&kv, dn, dvh, &mut want_sites);
+        let want_wide: Vec<i64> = wc.iter().map(|&x| x as i64).collect();
+        for blocks in MULTI_G {
+            let at = |e: String| format!("{e} (at {blocks} blocks, the cache row {dn} + {dvh})");
+            let (oc, orot, ow, words) = (r.zeros(4 * dn), r.zeros(4 * dvh), r.zeros(8 * dn), r.zeros(32));
+            let sites = r.dev.cache_row_store(d, g, dn, dvh, oc, ow, orot, blocks, words);
+            r.dev.sync();
+            r.same("K22C", i, "c_kv value", &r.get::<i32>(oc, dn), &wc).map_err(at)?;
+            r.same("K22C", i, "k_rot value", &r.get::<i32>(orot, dvh), &wr).map_err(at)?;
+            r.same("K22C", i, "wide c_kv value", &r.get::<i64>(ow, dn), &want_wide).map_err(at)?;
+            let got = match sites {
+                Some(s) => s,
+                None => {
+                    let w = r.get::<u64>(words, 4);
+                    let mut s = Sites::new();
+                    cache_row_obs_to_sites(&w, &mut s);
+                    s
+                }
+            };
+            let (gs, ws) = (format!("{got:?}"), format!("{want_sites:?}"));
+            if gs != ws {
+                return Err(at(format!("{}: kernel K22C, record {i}: the device's observation {gs}, the machine's {ws}", r.set)));
+            }
+            r.compared("K22C", 1);
         }
     }
     Ok(())
@@ -1056,12 +1089,56 @@ fn run_mla<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
             r.same("K18", rec, "softmax clamps", &[word(1).sum::<u64>() as i128], &[clamps as i128])?;
             r.same("K18", rec, "gate saturations", &[word(2).sum::<u64>() as i128], &[sat as i128])?;
             r.compared("K18", 1);
-            Ok(())
+            gate_record(r, rec, h_n * dvh, &luts)
         })();
         r.release();
         out?;
     }
     f.end().map_err(bad)
+}
+
+/// K23 (the MLA gate) beside each K18 record: `n` AF1 values (the record's gate width) drawn from the record's number on
+/// a base from -40 to 40 (to the Q6.9 saturation and past the i64 cap), at every block count of [`MULTI_G`]; the
+/// values and the Sites held to the machine's own gate (`ops::sig_gate_q115`) through the LUT the card is given.
+fn gate_record<D: Device>(r: &Run<D>, rec: usize, n: usize, luts: &Luts) -> Result<(), String> {
+    const BASES: [i32; 8] = [-40, -21, -13, -9, 0, 9, 20, 40];
+    let e = BASES[rec % BASES.len()];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (rec as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let vals: Vec<i32> = (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let bits = ((x >> 33) % 32) as u32;
+            let m = if bits == 0 { 0 } else { ((x >> 1) as i64 >> (63 - bits)) as i32 };
+            if x & 1 == 1 { m } else { m.wrapping_neg() }
+        })
+        .collect();
+    let mut want_sites = Sites::new();
+    let want = kanonic_machine::ops::sig_gate_q115(&kanonic_machine::ops::Af1 { vals: vals.clone(), e }, luts, &mut want_sites);
+    let sig: Vec<u16> = (0..=u16::MAX).map(|v| luts.sig(v as i16)).collect();
+    let (bv, bb, bt) = (r.up(&vals), r.up(&[e]), r.up(&sig));
+    for blocks in MULTI_G {
+        let at = |m: String| format!("{m} (at {blocks} blocks, base {e})");
+        let (out, words) = (r.zeros(2 * n), r.zeros(24));
+        let sites = r.dev.sig_gate(bv, bb, e, n, bt, out, blocks, words, luts);
+        r.dev.sync();
+        r.same("K23", rec, "gate", &r.get::<u16>(out, n), &want).map_err(at)?;
+        let got = match sites {
+            Some(s) => s,
+            None => {
+                let w = r.get::<u64>(words, 3);
+                r.same("K23", rec, "regrid error word", &[w[2] as i128], &[0]).map_err(at)?;
+                let mut s = Sites::new();
+                gate_obs_to_sites(&w, &mut s);
+                s
+            }
+        };
+        let (gs, ws) = (format!("{got:?}"), format!("{want_sites:?}"));
+        if gs != ws {
+            return Err(at(format!("{}: kernel K23, record {rec}: the device's observation {gs}, the machine's {ws}", r.set)));
+        }
+        r.compared("K23", 1);
+    }
+    Ok(())
 }
 
 /// The mix set: its M records (one AttnRes mix) through K11 and through K11M at every block count of [`MULTI_G`],

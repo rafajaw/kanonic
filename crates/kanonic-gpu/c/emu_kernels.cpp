@@ -259,6 +259,14 @@ extern "C" void emu_kv_store(const int64_t *dots, const int32_t *grids, int h_n,
     for (int i = 0; i < 4; i++) words[i] = w[i];
 }
 
+// K23, the MLA gate, over `blocks` blocks (check_gate.c); its three words zeroed here.
+extern "C" void emu_sig_gate(const int32_t *vals, const int32_t *base, int n, const uint16_t *sig_t, uint16_t *out, unsigned blocks,
+                             uint64_t *words) {
+    unsigned long long w[3] = {0, 0, 0};
+    emu_launch(blocks, [&] { k3q_sig_gate(vals, base, n, sig_t, out, w); });
+    for (int i = 0; i < 3; i++) words[i] = w[i];
+}
+
 // k3q_planes alone (check_k3dp8.c reads the groups' marks).
 extern "C" void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
     emu_launch(2, [&] { k3q_planes(ahat, n, vecs, planes); });

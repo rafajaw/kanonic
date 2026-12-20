@@ -28,7 +28,8 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use kanonic_load::weights::{Int16Tensor, Mxfp4Tensor};
 use kanonic_machine::lut::Luts;
-use kanonic_machine::model::{DsaArgs, LayerChunkArgs, LayerDeviceArgs, MatmulBackend, MlaAppendArgs, MlaAttnArgs};
+use kanonic_machine::model::{DsaArgs, LayerChunkArgs, LayerDeviceArgs, MatmulBackend, MlaAppendArgs, MlaAttnArgs, MlaBack, MlaBackArgs, MlaFront,
+                              MlaFrontArgs};
 use kanonic_machine::ops::{af1_store_i64, af1_to_mxfp8, af1_to_q69, conv4_silu, conv4_silu_exact, kda_alpha, kda_beta, kda_head_step,
                            kda_z9, kf19_scale_q115, l2norm_q015_exact, mix_entries, moe_aggregate, moe_combine, rmsnorm, rmsnorm_af1,
                            router_score, router_select, router_weights, sig_gate_q115, situ_glu, Af1, Dots, Mxfp8Vec, RawRows,
@@ -293,6 +294,37 @@ pub trait Device {
             let w: Vec<i64> = k.iter().map(|&x| x as i64).collect();
             self.write(out_wide, bytes_of(&w));
         }
+        Some(sites)
+    }
+    /// K23: the MLA gate (`ops::sig_gate_q115`) of `n` AF1 values (at `vals`, their base at `base`, `e` on the host)
+    /// into `out` (n u16) over `blocks` blocks, through the sigmoid LUT at `sig_t` (`tables4`'s first). A GPU leaves
+    /// three words at `words` (zeroed by the caller; [`gate_obs_to_sites`]) and returns `None`. This default runs the
+    /// machine's own gate and returns its Sites.
+    #[allow(clippy::too_many_arguments)]
+    fn sig_gate(&self, vals: Buf, base: Buf, e: i32, n: usize, sig_t: Buf, out: Buf, blocks: usize, words: Buf, luts: &Luts) -> Option<Sites> {
+        let _ = (base, sig_t, blocks, words);
+        let x = Af1 { vals: vec_of(&self.read(vals, 4 * n)), e };
+        let mut sites = Sites::new();
+        let g = kanonic_machine::ops::sig_gate_q115(&x, luts, &mut sites);
+        self.write(out, bytes_of(&g));
+        Some(sites)
+    }
+    /// K22 as the cache row's stores (`Model::store_cache_row`): ONE head of `kv_lora` + `dr` dots (`dots`, `grids`)
+    /// onto the cache grid, c_kv into `out_c` (and into `out_wide` as i64, its norm's input), k_rot into `out_rot`, over
+    /// `blocks` blocks. A GPU leaves K22's four words at `words` ([`cache_row_obs_to_sites`]) and returns `None`. This
+    /// default runs the machine's own store and returns its Sites.
+    #[allow(clippy::too_many_arguments)]
+    fn cache_row_store(&self, dots: Buf, grids: Buf, kv_lora: usize, dr: usize, out_c: Buf, out_wide: Buf, out_rot: Buf, blocks: usize,
+                       words: Buf) -> Option<Sites> {
+        let _ = (blocks, words);
+        let n = kv_lora + dr;
+        let kv = RawRows { dots: vec_of(&self.read(dots, 8 * n)), grids: vec_of(&self.read(grids, 4 * n)) };
+        let mut sites = Sites::new();
+        let (c, r) = kanonic_machine::model::Model::store_cache_row(&kv, kv_lora, dr, &mut sites);
+        self.write(out_c, bytes_of(&c));
+        let wide: Vec<i64> = c.iter().map(|&x| x as i64).collect();
+        self.write(out_wide, bytes_of(&wide));
+        self.write(out_rot, bytes_of(&r));
         Some(sites)
     }
     /// The per-kernel device timer, when the device has one and it is on (`--kernel-times 1`).
@@ -616,6 +648,85 @@ pub(crate) fn kv_obs_to_sites(w: &[u64], has_k: bool, has_v: bool, sites: &mut S
     sites.mla_cache_sat += w[2];
     sites.observe_amax_int("mla_kpass_store", (w[3] as u32) as i64, MLA_KPASS_GRID);
     sites.observe_amax_int("mla_v_store", (w[3] >> 32) as i64, MLA_V_GRID);
+}
+
+/// K22's four words as the CACHE ROW's, through `Model::store_cache_row`'s site calls: the pre-clamp maximum over c_kv
+/// and k_rot together (`mla_ckv_preclamp`; the magnitudes are non-negative, so the larger f64), the saturations, and
+/// the stored maximum over both on the cache grid (`mla_ckv_q213`).
+pub(crate) fn cache_row_obs_to_sites(w: &[u64], sites: &mut Sites) {
+    sites.observe_amax("mla_ckv_preclamp", f64::from_bits(w[0].max(w[1])));
+    sites.mla_cache_sat += w[2];
+    sites.observe_amax_int("mla_ckv_q213", (w[3] as u32).max((w[3] >> 32) as u32) as i64, MLA_CACHE_GRID);
+}
+
+/// K23's three words into a Sites through `ops::af1_to_q69`'s site calls (the gate's conversion), after the regrid's
+/// error word the machine asserts.
+pub(crate) fn gate_obs_to_sites(w: &[u64], sites: &mut Sites) {
+    assert!(w[2] as u32 == 0, "GPU backend: K23 hit a bound the machine asserts");
+    sites.add_fixed_grid_sat("af1_q69", w[0]);
+    sites.observe_amax_int("af1_q69_preclamp", w[1] as i64, -9);
+}
+
+/// The append's work block ([`GpuBackend::launch_kv_append`]): the normed row, its unused gated copy, KNM's scratch
+/// and partials, the kv_b product's dots.
+fn kv_append_layout(lora: usize, rows: usize) -> Packed {
+    let g = lora.div_ceil(THREADS as usize).clamp(1, 256);
+    packed(&[4 * lora, 4 * lora, 8 * lora, 16 * g, 24 * g, 8 * rows])
+}
+
+/// The append's 13 words (KNM's 8, its error flag, K22's 4) into a Sites, through `derive_kv`'s site calls, or the host
+/// twins' Sites where they answered.
+fn decode_kv_append(rd: &[u8], knm_s: Option<Sites>, kv_s: Option<Sites>, dn: usize, dvh: usize) -> Sites {
+    let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
+    let mut sites = Sites::new();
+    match knm_s {
+        Some(x) => sites.merge(x),
+        None => {
+            assert!(w64(8) as u32 == 0, "GPU backend: the c_kv norm hit a bound the machine asserts");
+            let words: Vec<u64> = (0..8).map(w64).collect();
+            k8_obs_to_sites(&words, "rms_out_kv_a", &mut sites);
+        }
+    }
+    match kv_s {
+        Some(x) => sites.merge(x),
+        None => {
+            let words: Vec<u64> = (9..13).map(w64).collect();
+            kv_obs_to_sites(&words, dn > 0, dvh > 0, &mut sites);
+        }
+    }
+    sites
+}
+
+/// One AF1 store's six words (K2M's `Af1Obs` from `at`) into a Sites, through the machine's `to_af1` site calls, or the
+/// host twin's Sites; and the store's base.
+fn decode_store(rd: &[u8], at: usize, host: Option<Sites>) -> (i32, Sites) {
+    let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
+    let base = w64(at) as u32 as i32;
+    match host {
+        Some(h) => (base, h),
+        None => {
+            assert!(w64(at + 5) as u32 == 0, "GPU backend: K2M hit a bound the machine asserts");
+            let mut s = Sites::new();
+            af1b_obs_to_sites(w64(at + 1), w64(at + 2), w64(at + 3), w64(at + 4) as u32 as i32, &mut s);
+            (base, s)
+        }
+    }
+}
+
+/// What an MLA front leaves on the device for its back ([`GpuBackend::mla_front`]): the layer, q and its base, the
+/// indexer's q and weights (a DSA layer: heads, head dim), the gate's g and its base, the shapes.
+struct MlaPend {
+    layer: usize,
+    q: Buf,
+    q_e: i32,
+    qi: Buf,
+    wi: Buf,
+    g: Buf,
+    g_base: Buf,
+    g_e: i32,
+    dims: (usize, usize, usize, usize),
+    dsa: Option<(usize, usize)>,
+    hid: usize,
 }
 
 /// K2M's per-block partials (each sized for its block count): found, finest grid, aligned amax lo / hi.
@@ -1041,6 +1152,8 @@ pub struct CudaDevice {
     k3pdas: *mut c_void,
     /// K22: the MLA cache's fixed-base KF19 stores.
     kvs: *mut c_void,
+    /// K23: the MLA gate.
+    sgate: *mut c_void,
     k3pdam_table: std::cell::RefCell<(Buf, usize)>,
     k18: *mut c_void,
     k19: *mut c_void,
@@ -1107,6 +1220,7 @@ impl CudaDevice {
         let k3pdam = cu.function(m, "k3q_k3pda_many")?;
         let k3pdas = cu.function(m, "k3q_k3pda_sel")?;
         let kvs = cu.function(m, "k3q_kv_store")?;
+        let sgate = cu.function(m, "k3q_sig_gate")?;
         let k18 = cu.function(m, "k3q_k18_mla_core")?;
         let k19 = cu.function(m, "k3q_k19_dsa_scores")?;
         let k5 = cu.function(m, "k3q_k5_moe_middle")?;
@@ -1134,7 +1248,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1288,6 +1402,16 @@ impl Device for CudaDevice {
             arg(&mut ow), arg(&mut w),
         ]));
         None
+    }
+    fn sig_gate(&self, vals: Buf, base: Buf, _e: i32, n: usize, sig_t: Buf, out: Buf, blocks: usize, words: Buf, _luts: &Luts) -> Option<Sites> {
+        assert!(n < i32::MAX as usize && blocks > 0, "GPU backend: K23 indexes its values in an int");
+        let (mut vb, mut bb, mut ni, mut tb, mut ob, mut w) = (vals, base, n as i32, sig_t, out, words);
+        ok(self.cu.launch(self.sgate, blocks as u32, THREADS, &mut [arg(&mut vb), arg(&mut bb), arg(&mut ni), arg(&mut tb), arg(&mut ob), arg(&mut w)]));
+        None
+    }
+    fn cache_row_store(&self, dots: Buf, grids: Buf, kv_lora: usize, dr: usize, out_c: Buf, out_wide: Buf, out_rot: Buf, blocks: usize,
+                       words: Buf) -> Option<Sites> {
+        self.kv_store(dots, grids, 1, kv_lora, dr, MLA_CACHE_GRID, MLA_CACHE_GRID, out_c, out_rot, out_wide, blocks, words)
     }
     fn sync(&self) {
         ok(self.cu.sync())
@@ -2294,6 +2418,9 @@ pub struct GpuStats {
     /// MLA rows derived ON the device into their mirrors (`mla_append`, K22), and the mirrors grown on the device.
     pub mla_appends: Cell<u64>,
     pub mla_grows: Cell<u64>,
+    /// MLA passes run on the device as ONE chain (`mla_front` + `mla_back`), and the score reads their selections made.
+    pub mla_halves: Cell<u64>,
+    pub mla_score_reads: Cell<u64>,
     /// DSA score sets on the device (K19), and the keys uploaded to their mirrors.
     pub dsa_calls: Cell<u64>,
     pub dsa_rows: Cell<u64>,
@@ -2537,6 +2664,10 @@ pub struct GpuBackend<D: Device> {
     /// `mla_append`'s two blocks: the one written and read (c_kv, the observation words), the work (the norm's, the
     /// product's, the store's).
     mla_a: RefCell<[Scratch; 2]>,
+    /// `mla_front` / `mla_back`'s blocks (the front's written-and-read words, its work, the back's) and what the front
+    /// left for its back.
+    mla_h: RefCell<[Scratch; 3]>,
+    mla_pend: RefCell<Option<MlaPend>>,
     mla_tag: Cell<u64>,
     /// Each DSA layer's key mirror (tag, rows held, capacity in rows, the keys) and its scratch (q, w,
     /// the scores, the error word). Tags come from `mla_tag` (unique across both mirrors).
@@ -2774,6 +2905,8 @@ impl<D: Device> GpuBackend<D> {
             mla: RefCell::new(HashMap::new()),
             mla_s: RefCell::new(std::array::from_fn(|_| Scratch::default())),
             mla_a: RefCell::new(std::array::from_fn(|_| Scratch::default())),
+            mla_h: RefCell::new(std::array::from_fn(|_| Scratch::default())),
+            mla_pend: RefCell::new(None),
             mla_tag: Cell::new(0),
             dsa: RefCell::new(HashMap::new()),
             dsa_s: RefCell::new(std::array::from_fn(|_| Scratch::default())),
@@ -4499,6 +4632,8 @@ impl<D: Device> GpuBackend<D> {
         release_scratch(dev, &mut self.echunk.borrow_mut()[..]);
         release_scratch(dev, &mut self.mla_s.borrow_mut()[..]);
         release_scratch(dev, &mut self.mla_a.borrow_mut()[..]);
+        release_scratch(dev, &mut self.mla_h.borrow_mut()[..]);
+        *self.mla_pend.borrow_mut() = None;
         release_scratch(dev, &mut self.dsa_s.borrow_mut()[..]);
         self.retired.set(false);
     }
@@ -5060,6 +5195,96 @@ impl<D: Device> GpuBackend<D> {
         Some((tag, capacity, kp, kr, v))
     }
 
+    /// The append's chain launched, no sync (`mla_append`, `mla_front`): `ckv64` (c_kv as i64 on the cache grid) normed
+    /// by KNM into `work` ([`kv_append_layout`]), the kv_b product, K22 into the mirror's row `n` (k_pass at `kp`, v at
+    /// `v`). Its 13 words at `ob` (zeroed by the caller; [`decode_kv_append`]). Returns the host twins' Sites.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kv_append(&self, ckv64: Buf, norm: (&str, &Int16Tensor), kv_b: (&str, &Int16Tensor), hd: (usize, usize, usize), n: usize,
+                        kp: Buf, v: Buf, work: Buf, ob: Buf) -> (Option<Sites>, Option<Sites>) {
+        let ((norm_name, nw), (kvb_name, bw), (h_n, dn, dvh)) = (norm, kv_b, hd);
+        let (lora, rows) = (nw.q.len(), h_n * (dn + dvh));
+        let blocks = |m: usize| m.div_ceil(THREADS as usize).clamp(1, 256);
+        let (g, g2) = (blocks(lora), blocks(rows));
+        let rb = |name: &str, bytes: &[u8], len: usize| -> Buf {
+            self.resident(name, 1, len, || Resident { weights: self.upload(bytes), w_se: None, rows: 1, cols: len, packed: false }).0
+        };
+        let w_norm = self.resident_i16(&format!("{norm_name}#mla"), &nw.q);
+        let unit_b = rb(&format!("#unit_gate{lora}"), bytes_of(&vec![32768i64; lora]), lora);
+        let grids: Vec<i32> = bw.e_rows.iter().map(|&e| e + RMS_OUT_GRID).collect();
+        let grids_b = rb(&format!("{kvb_name}#grids_rms"), bytes_of(&grids), rows);
+        let wk = kv_append_layout(lora, rows);
+        let w_at = |k: usize| work + wk.off[k] as Buf;
+        let knm_s = self.dev.knm(ckv64, None, MLA_CACHE_GRID, lora, w_norm, nw.e_rows[0], unit_b, w_at(1), g, w_at(2), w_at(3), w_at(4), w_at(0),
+                                 ob, ob + 64, "", "rms_out_kv_a");
+        self.k1_sharded(kvb_name, bw, w_at(0), w_at(5));
+        let kv_s = self.dev.kv_store(w_at(5), grids_b, h_n, dn, dvh, MLA_KPASS_GRID, MLA_V_GRID, kp + (4 * h_n * dn * n) as Buf,
+                                     v + (4 * h_n * dvh * n) as Buf, 0, g2, ob + 72);
+        (knm_s, kv_s)
+    }
+
+    /// The layer's KEY mirror made to hold `ms`'s keys (`idx_k`, `d` each): (the keys, the capacity). The same rules as
+    /// the cache's ([`GpuBackend::get_mla_mirror`]): this state's when its tag and rows are the state's record, then only
+    /// the keys appended since are uploaded; otherwise every key under a fresh tag. The host holds every key, so a key of
+    /// another length is the only decline.
+    fn get_dsa_mirror(&self, layer: usize, ms: &mut kanonic_machine::state::MlaLayerState, d: usize) -> Option<(Buf, usize)> {
+        let n = ms.idx_k.len();
+        if ms.idx_k.iter().any(|r| r.len() != d) {
+            return None;
+        }
+        let wk = 4 * d;
+        let mut mirrors = self.dsa.borrow_mut();
+        let m = mirrors.get(&layer).copied();
+        let valid = matches!(m, Some((tag, rows, capacity, _)) if tag != 0 && tag == ms.idx_mirror.tag && rows == ms.idx_mirror.rows && rows <= n && n <= capacity);
+        // The new buffer is one group from its alloc through the writes and the insertion; the replaced entry is
+        // removed before its buffer is freed (a failure below must leave neither a stale entry nor a live buffer).
+        let mut group = FreeOnDrop::new(self);
+        let (tag, from, capacity, keys) = if valid {
+            let (tag, rows, capacity, keys) = m.unwrap();
+            (tag, rows, capacity, keys)
+        } else {
+            // A different state into the existing capacity: the entry INVALID (tag 0, rows 0) before row 0 is
+            // overwritten; a grow: the old entry detached and freed, the new buffer guarded.
+            let (capacity, keys) = match m {
+                Some((_, _, capacity, keys)) if n <= capacity => {
+                    if let Some(e) = mirrors.get_mut(&layer) {
+                        *e = (0, 0, capacity, keys);
+                    }
+                    (capacity, keys)
+                }
+                Some((_, _, _, keys)) => {
+                    mirrors.remove(&layer);
+                    self.free_owned(keys);
+                    let capacity = (2 * n).max(self.mla_min_capacity);
+                    (capacity, group.alloc(wk * capacity))
+                }
+                None => {
+                    let capacity = (2 * n).max(self.mla_min_capacity);
+                    (capacity, group.alloc(wk * capacity))
+                }
+            };
+            self.mla_tag.set(self.mla_tag.get() + 1);
+            (self.mla_tag.get(), 0, capacity, keys)
+        };
+        {
+            let _t = span("gpu.write");
+            for i in from..n {
+                self.dev.write(keys + (wk * i) as Buf, bytes_of(&ms.idx_k[i]));
+            }
+        }
+        self.stats.dsa_rows.set(self.stats.dsa_rows.get() + (n - from) as u64);
+        mirrors.insert(layer, (tag, n, capacity, keys));
+        group.take(); // the map owns the buffer
+        ms.idx_mirror = kanonic_machine::state::MlaMirror { tag, rows: n };
+        Some((keys, capacity))
+    }
+
+    /// A product's per-row grids for an input on grid `e` (`e_rows[r] + e`, the store's grids), resident under its
+    /// name and `e`.
+    fn resident_grids(&self, name: &str, w: &Int16Tensor, e: i32) -> Buf {
+        let gr: Vec<i32> = w.e_rows.iter().map(|&r| r + e).collect();
+        self.resident(&format!("{name}#grids{e}"), 1, w.rows, || Resident { weights: self.upload(bytes_of(&gr)), w_se: None, rows: 1, cols: w.rows, packed: false }).0
+    }
+
     fn k1_sharded(&self, name: &str, w: &Int16Tensor, x: Buf, dots: Buf) {
         let (rows, cols) = (w.rows, w.cols);
         if self.shards.is_empty() {
@@ -5557,59 +5782,15 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         }
         let DsaArgs { layer, ms, q, w, heads, d } = a;
         let n = ms.idx_k.len();
-        let shapes = n >= 1 && d >= 1 && d <= 128 && q.len() == heads * d && w.len() == heads && ms.idx_k.iter().all(|r| r.len() == d);
+        let shapes = n >= 1 && d >= 1 && d <= 128 && q.len() == heads * d && w.len() == heads;
         if !shapes {
             self.stats.declined.set(self.stats.declined.get() + 1);
             return None;
         }
-        let wk = 4 * d;
-        let mut mirrors = self.dsa.borrow_mut();
-        let m = mirrors.get(&layer).copied();
-        let valid = matches!(m, Some((tag, rows, capacity, _)) if tag != 0 && tag == ms.idx_mirror.tag && rows == ms.idx_mirror.rows && rows <= n && n <= capacity);
-        // The new buffer is one group from its alloc through the writes and the insertion; the replaced entry is
-        // removed before its buffer is freed (a failure below must leave neither a stale entry nor a live buffer).
-        let mut group = FreeOnDrop::new(self);
-        let (tag, from, capacity, keys) = if valid {
-            // Append: keep the committed prefix; the map's tag/rows stay the committed ones until the last write.
-            let (tag, rows, capacity, keys) = m.unwrap();
-            (tag, rows, capacity, keys)
-        } else {
-            // Whole upload. A different state into the existing capacity: keep the pointers/capacity in the map but make
-            // the entry INVALID (tag 0, rows 0) BEFORE row 0 is overwritten; a failed write leaves it invalid, releasable
-            // and requiring a whole upload on retry. A grow: detach the old entry, free it (a failed
-            // free retires) and guard the new buffer.
-            let (capacity, keys) = match m {
-                Some((_, _, capacity, keys)) if n <= capacity => {
-                    if let Some(e) = mirrors.get_mut(&layer) {
-                        *e = (0, 0, capacity, keys);
-                    }
-                    (capacity, keys)
-                }
-                Some((_, _, _, keys)) => {
-                    mirrors.remove(&layer);
-                    self.free_owned(keys);
-                    let capacity = (2 * n).max(self.mla_min_capacity);
-                    (capacity, group.alloc(wk * capacity))
-                }
-                None => {
-                    let capacity = (2 * n).max(self.mla_min_capacity);
-                    (capacity, group.alloc(wk * capacity))
-                }
-            };
-            self.mla_tag.set(self.mla_tag.get() + 1);
-            (self.mla_tag.get(), 0, capacity, keys)
+        let Some((keys, capacity)) = self.get_dsa_mirror(layer, ms, d) else {
+            self.stats.declined.set(self.stats.declined.get() + 1);
+            return None;
         };
-        {
-            let _t = span("gpu.write");
-            for i in from..n {
-                self.dev.write(keys + (wk * i) as Buf, bytes_of(&ms.idx_k[i]));
-            }
-        }
-        self.stats.dsa_rows.set(self.stats.dsa_rows.get() + (n - from) as u64);
-        mirrors.insert(layer, (tag, n, capacity, keys));
-        group.take(); // the map owns the buffer
-        ms.idx_mirror = kanonic_machine::state::MlaMirror { tag, rows: n };
-        drop(mirrors);
         let mut s = self.dsa_s.borrow_mut();
         let (qb, wb, sb, eb) = (s[0].get(&self.dev, &self.retired, 4 * q.len()), s[1].get(&self.dev, &self.retired, 4 * w.len()), s[2].get(&self.dev, &self.retired, 8 * capacity), s[3].get(&self.dev, &self.retired, 8));
         {
@@ -5710,24 +5891,13 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             self.stats.declined.set(self.stats.declined.get() + 1);
             return None;
         };
-        let blocks = |m: usize| m.div_ceil(THREADS as usize).clamp(1, 256);
-        let (g, g2) = (blocks(lora), blocks(rows));
-        let rb = |name: &str, bytes: &[u8], len: usize| -> Buf {
-            self.resident(name, 1, len, || Resident { weights: self.upload(bytes), w_se: None, rows: 1, cols: len, packed: false }).0
-        };
-        let w_norm = self.resident_i16(&format!("{norm_name}#mla"), &nw.q);
-        let unit_b = rb(&format!("#unit_gate{lora}"), bytes_of(&vec![32768i64; lora]), lora);
-        let grids: Vec<i32> = bw.e_rows.iter().map(|&e| e + RMS_OUT_GRID).collect();
-        let grids_b = rb(&format!("{kvb_name}#grids_rms"), bytes_of(&grids), rows);
-        // The written-and-read block: c_kv as i64, then 13 words (K8's 8, its error flag, K22's 4). The work: the
-        // normed row, its unused gated copy, KNM's scratch and partials, the product's dots.
+        // The written-and-read block: c_kv as i64, then 13 words (K8's 8, its error flag, K22's 4).
         let io = packed(&[8 * lora, 8 * 13]);
-        let wk = packed(&[4 * lora, 4 * lora, 8 * lora, 16 * g, 24 * g, 8 * rows]);
+        let wk = kv_append_layout(lora, rows);
         let mut s = self.mla_a.borrow_mut();
         let blk = s[0].get(&self.dev, &self.retired, io.end);
         let work = s[1].get(&self.dev, &self.retired, wk.end);
-        let (at, w_at) = (|k: usize| blk + io.off[k] as Buf, |k: usize| work + wk.off[k] as Buf);
-        let ob = |k: usize| at(1) + (8 * k) as Buf;
+        let ob = blk + io.off[1] as Buf;
         let mut first: Vec<u8> = Vec::with_capacity(io.end);
         for &x in c_kv {
             first.extend_from_slice(&(x as i64).to_le_bytes());
@@ -5740,41 +5910,290 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
                 self.dev.write(kr + (4 * dr * n) as Buf, bytes_of(k_rot));
             }
             let _t = span("gpu.kernel");
-            let knm_s = self.dev.knm(blk, None, MLA_CACHE_GRID, lora, w_norm, nw.e_rows[0], unit_b, w_at(1), g, w_at(2), w_at(3), w_at(4), w_at(0),
-                                     ob(0), ob(8), "", "rms_out_kv_a");
-            self.k1_sharded(kvb_name, bw, w_at(0), w_at(5));
-            let kv_s = self.dev.kv_store(w_at(5), grids_b, h_n, dn, dvh, MLA_KPASS_GRID, MLA_V_GRID, kp + (4 * h_n * dn * n) as Buf,
-                                         v + (4 * h_n * dvh * n) as Buf, 0, g2, ob(9));
+            let r = self.launch_kv_append(blk, (norm_name, nw), (kvb_name, bw), (h_n, dn, dvh), n, kp, v, work, ob);
             self.dev.sync();
-            (knm_s, kv_s)
+            r
         };
         let rd = {
             let _t = span("gpu.read");
-            self.dev.read(at(1), 8 * 13)
+            self.dev.read(ob, 8 * 13)
         };
-        let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
-        let mut sites = Sites::new();
-        match knm_s {
-            Some(x) => sites.merge(x),
-            None => {
-                assert!(w64(8) as u32 == 0, "GPU backend: the c_kv norm hit a bound the machine asserts");
-                let words: Vec<u64> = (0..8).map(w64).collect();
-                k8_obs_to_sites(&words, "rms_out_kv_a", &mut sites);
-            }
-        }
-        match kv_s {
-            Some(x) => sites.merge(x),
-            None => {
-                let words: Vec<u64> = (9..13).map(w64).collect();
-                kv_obs_to_sites(&words, dn > 0, dvh > 0, &mut sites);
-            }
-        }
+        let sites = decode_kv_append(&rd, knm_s, kv_s, dn, dvh);
         drop(s);
         // The row is the mirror's: the map and the state's record say n + 1.
         self.mla.borrow_mut().insert(layer, (tag, n + 1, capacity, kp, kr, v));
         ms.mirror = kanonic_machine::state::MlaMirror { tag, rows: n + 1 };
         self.stats.mla_appends.set(self.stats.mla_appends.get() + 1);
         Some(sites)
+    }
+
+    fn mla_front(&self, a: MlaFrontArgs<'_, '_>) -> Option<MlaFront> {
+        // An MLA pass's FRONT on the device as one chain. ONE write (xn and the zeroed words): the products
+        // on xn (q_a, kv_a, g; a DSA layer's wk and weights_proj) and the stores of q_a, g and weights_proj; the cache row's
+        // stores (K22: c_kv, its wide copy, k_rot into the mirror's row n); q_a's norm (KNM's AF1 mode on q_a's store);
+        // the products on the q latent (q_b; wq_b) and their stores; the row's k_pass / v into the mirror (the append's
+        // chain). One sync; the reads: the words, c_kv, k_rot, a DSA layer's wk dots. What the back needs stays on the
+        // device ([`MlaPend`]).
+        if !self.layer_step || self.nomla {
+            return None;
+        }
+        let MlaFrontArgs { layer, xn, ms, tensor: t, dims, kv_lora: lora, dsa } = a;
+        let (h_n, dn, dr, dvh) = dims;
+        if dsa.is_some() && self.nodsa {
+            return None;
+        }
+        let nm = |s: &str| format!("model.layers.{layer}.self_attn.{s}.weight");
+        let (qa_n, kva_n, g_n, qan_n, qb_n) = (nm("q_a_proj"), nm("kv_a_proj_with_mqa"), nm("g_proj"), nm("q_a_layernorm"), nm("q_b_proj"));
+        let (kvan_n, kvb_n, o_n) = (nm("kv_a_layernorm"), nm("kv_b_proj"), nm("o_proj"));
+        let (wk_n, wp_n, wqb_n) = (nm("indexer.wk"), nm("indexer.weights_proj"), nm("indexer.wq_b"));
+        let (qa, kva, g, qan, qb) = (t(&qa_n), t(&kva_n), t(&g_n), t(&qan_n), t(&qb_n));
+        let (kvan, kvb, o) = (t(&kvan_n), t(&kvb_n), t(&o_n));
+        let idx = dsa.map(|_| (t(&wk_n), t(&wp_n), t(&wqb_n)));
+        let (hid, n, qa_r) = (xn.len(), ms.k_pass.len(), qa.rows);
+        let (hh, d, topk) = dsa.unwrap_or((0, 0, 0));
+        // The core's set (K18 holds at most 2,048): at most top-k at a DSA layer, every position elsewhere.
+        let att_max = if dsa.is_some() { topk.min(n + 1) } else { n + 1 };
+        let shapes = hid > 0
+            && lora > 0
+            && h_n > 0
+            && (qa.cols, kva.cols, g.cols) == (hid, hid, hid)
+            && kva.rows == lora + dr
+            && g.rows == h_n * dvh
+            && qan.q.len() == qa_r
+            && !qan.e_rows.is_empty()
+            && (qb.rows, qb.cols) == (h_n * (dn + dr), qa_r)
+            && kvan.q.len() == lora
+            && !kvan.e_rows.is_empty()
+            && (kvb.rows, kvb.cols) == (h_n * (dn + dvh), lora)
+            && (o.rows, o.cols) == (hid, h_n * dvh)
+            && ms.c_kv.len() == n
+            && att_max >= 1
+            && att_max <= 2048
+            && match &idx {
+                Some((wk, wp, wqb)) => {
+                    ms.idx_k.len() == n && (1..=128).contains(&d) && hh >= 1 && (wk.rows, wk.cols) == (d, hid) && (wp.rows, wp.cols) == (hh, hid)
+                        && (wqb.rows, wqb.cols) == (hh * d, qa_r)
+                }
+                None => true,
+            };
+        let mirror = if shapes { self.get_mla_mirror(layer, ms, (4 * h_n * dn, 4 * dr, 4 * h_n * dvh), 1) } else { None };
+        let Some((tag, capacity, kp, kr, v)) = mirror else {
+            self.stats.declined.set(self.stats.declined.get() + 1);
+            return None;
+        };
+        let blocks = |m: usize| m.div_ceil(THREADS as usize).clamp(1, 256);
+        let gq = blocks(qa_r);
+        let gmax = [qa_r, g.rows, hh, qb.rows, hh * d].iter().map(|&r| blocks(r)).max().unwrap_or(1);
+        let kvl = kv_append_layout(lora, h_n * (dn + dvh));
+        // The work: the seven products' dots, the five stores' values, K2M's partials, c_kv and its wide copy, q_a's
+        // normed latent with KNM's scratch, partials and unused gated copy, the append's work.
+        let wl = packed(&[8 * qa_r, 8 * (lora + dr), 8 * g.rows, 8 * d, 8 * hh, 8 * qb.rows, 8 * hh * d, 4 * qa_r, 4 * g.rows, 4 * hh,
+                          4 * qb.rows, 4 * hh * d, 32 * gmax, 4 * lora, 8 * lora, 4 * qa_r, 8 * qa_r, 16 * gq, 24 * gq, 4 * qa_r, kvl.end]);
+        // The written-and-read block: xn, then 56 words: the five stores' six each (q_a, g, weights_proj, q, the indexer's
+        // q) at 0, 6, 12, 18, 24; the cache row's K22 four at 30; q_a's norm (K8's 8, its error flag) at 34; the append's
+        // 13 at 43.
+        const NW: usize = 56;
+        let io = packed(&[4 * hid, 8 * NW]);
+        let mut s = self.mla_h.borrow_mut();
+        let blk = s[0].get(&self.dev, &self.retired, io.end);
+        let work = s[1].get(&self.dev, &self.retired, wl.end);
+        drop(s);
+        let w_at = |k: usize| work + wl.off[k] as Buf;
+        let ob = |k: usize| blk + (io.off[1] + 8 * k) as Buf;
+        let store = |dots: Buf, grids: Buf, rows: usize, out: Buf, k: usize| -> Option<Sites> {
+            let gb = blocks(rows);
+            let p0 = w_at(12);
+            let parts = K2mParts { found: p0, gmin: p0 + (4 * gb) as Buf, lo: p0 + (8 * gb) as Buf, hi: p0 + (16 * gb) as Buf };
+            let obs = Af1Obs { base: ob(k), sat: ob(k + 1), amax_lo: ob(k + 2), amax_hi: ob(k + 3), gmin: ob(k + 4), errs: ob(k + 5) };
+            self.dev.k2m(dots, grids, rows, gb, &parts, out, &obs)
+        };
+        let mut first: Vec<u8> = Vec::with_capacity(io.end);
+        first.extend_from_slice(bytes_of(xn));
+        first.resize(io.end, 0);
+        let unit_q = {
+            let unit: Vec<i64> = vec![32768; qa_r];
+            self.resident(&format!("#unit_gate{qa_r}"), 1, qa_r, || Resident { weights: self.upload(bytes_of(&unit)), w_se: None, rows: 1, cols: qa_r, packed: false }).0
+        };
+        let w_qan = self.resident_i16(&format!("{qan_n}#mla"), &qan.q);
+        let (h_qa, h_g, h_wp, h_cr, h_qn, h_q, h_qi, h_an, h_kv) = {
+            {
+                let _t = span("gpu.write");
+                self.dev.write(blk, &first);
+            }
+            let _t = span("gpu.kernel");
+            self.k1_sharded(&qa_n, &qa, blk, w_at(0));
+            self.k1_sharded(&kva_n, &kva, blk, w_at(1));
+            self.k1_sharded(&g_n, &g, blk, w_at(2));
+            if let Some((wk, wp, _)) = &idx {
+                self.k1_sharded(&wk_n, wk, blk, w_at(3));
+                self.k1_sharded(&wp_n, wp, blk, w_at(4));
+            }
+            let h_qa = store(w_at(0), self.resident_grids(&qa_n, &qa, RMS_OUT_GRID), qa_r, w_at(7), 0);
+            let h_g = store(w_at(2), self.resident_grids(&g_n, &g, RMS_OUT_GRID), g.rows, w_at(8), 6);
+            let h_wp = idx.as_ref().map(|(_, wp, _)| store(w_at(4), self.resident_grids(&wp_n, wp, RMS_OUT_GRID), hh, w_at(9), 12));
+            let h_cr = self.dev.cache_row_store(w_at(1), self.resident_grids(&kva_n, &kva, RMS_OUT_GRID), lora, dr, w_at(13), w_at(14),
+                                                kr + (4 * dr * n) as Buf, blocks(lora + dr), ob(30));
+            let h_qn = self.dev.knm(w_at(7), Some(ob(0)), 0, qa_r, w_qan, qan.e_rows[0], unit_q, w_at(19), gq, w_at(16), w_at(17), w_at(18),
+                                    w_at(15), ob(34), ob(42), &qan_n, "rms_out_q_a");
+            self.k1_sharded(&qb_n, &qb, w_at(15), w_at(5));
+            let h_q = store(w_at(5), self.resident_grids(&qb_n, &qb, RMS_OUT_GRID), qb.rows, w_at(10), 18);
+            let h_qi = idx.as_ref().map(|(_, _, wqb)| {
+                self.k1_sharded(&wqb_n, wqb, w_at(15), w_at(6));
+                store(w_at(6), self.resident_grids(&wqb_n, wqb, RMS_OUT_GRID), hh * d, w_at(11), 24)
+            });
+            let (h_an, h_kv) = self.launch_kv_append(w_at(14), (&kvan_n, &kvan), (&kvb_n, &kvb), (h_n, dn, dvh), n, kp, v, w_at(20), ob(43));
+            self.dev.sync();
+            (h_qa, h_g, h_wp, h_cr, h_qn, h_q, h_qi, h_an, h_kv)
+        };
+        let (rd, c_kv, k_rot, wk_dots) = {
+            let _t = span("gpu.read");
+            let rd = self.dev.read(ob(0), 8 * NW);
+            let c_kv: Vec<i32> = vec_of(&self.dev.read(w_at(13), 4 * lora));
+            let k_rot: Vec<i32> = vec_of(&self.dev.read(kr + (4 * dr * n) as Buf, 4 * dr));
+            let wk_dots: Option<Vec<i64>> = idx.as_ref().map(|_| vec_of(&self.dev.read(w_at(3), 8 * d)));
+            (rd, c_kv, k_rot, wk_dots)
+        };
+        let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
+        let mut sites = Sites::new();
+        sites.merge(decode_store(&rd, 0, h_qa).1);
+        let (g_e, sg) = decode_store(&rd, 6, h_g);
+        sites.merge(sg);
+        if let Some(h) = h_wp {
+            sites.merge(decode_store(&rd, 12, h).1);
+        }
+        let (q_e, sq) = decode_store(&rd, 18, h_q);
+        sites.merge(sq);
+        if let Some(h) = h_qi {
+            sites.merge(decode_store(&rd, 24, h).1);
+        }
+        match h_cr {
+            Some(x) => sites.merge(x),
+            None => cache_row_obs_to_sites(&(30..34).map(w64).collect::<Vec<u64>>(), &mut sites),
+        }
+        match h_qn {
+            Some(x) => sites.merge(x),
+            None => {
+                assert!(w64(42) as u32 == 0, "GPU backend: q_a's norm hit a bound the machine asserts");
+                k8_obs_to_sites(&(34..42).map(w64).collect::<Vec<u64>>(), "rms_out_q_a", &mut sites);
+            }
+        }
+        sites.merge(decode_kv_append(&rd[8 * 43..], h_an, h_kv, dn, dvh));
+        // The row is the mirror's: the map and the state's record say n + 1.
+        self.mla.borrow_mut().insert(layer, (tag, n + 1, capacity, kp, kr, v));
+        ms.mirror = kanonic_machine::state::MlaMirror { tag, rows: n + 1 };
+        self.stats.mla_appends.set(self.stats.mla_appends.get() + 1);
+        *self.mla_pend.borrow_mut() = Some(MlaPend {
+            layer,
+            q: w_at(10),
+            q_e,
+            qi: w_at(11),
+            wi: w_at(9),
+            g: w_at(8),
+            g_base: ob(6),
+            g_e,
+            dims,
+            dsa: dsa.map(|(h, dd, _)| (h, dd)),
+            hid,
+        });
+        let wk = idx.as_ref().zip(wk_dots).map(|((wk, _, _), dots)| RawRows { dots, grids: wk.e_rows.iter().map(|&r| r + RMS_OUT_GRID).collect() });
+        Some(MlaFront { c_kv, k_rot, wk, sites })
+    }
+
+    fn mla_back(&self, a: MlaBackArgs<'_, '_>) -> Option<MlaBack> {
+        // The BACK, from what the front left: the new key into the key mirror (the host holds every key)
+        // and K19's scores; past top-k one sync to read them and the machine's selection, otherwise every position; the
+        // set written; the gate (K23 on g's store), the core (K18 over the mirror), o_proj and its store. One sync; the
+        // reads: the words, the output's values.
+        let MlaBackArgs { layer, ms, tensor: t, topk, select, scale, luts } = a;
+        let p = self.mla_pend.borrow_mut().take()?;
+        assert_eq!(p.layer, layer, "GPU backend: an MLA back for another layer than its front's");
+        let (h_n, _dn, _dr, dvh) = p.dims;
+        let n_all = ms.k_pass.len();
+        let (tag, rows, _, kp, kr, v) = self.mla.borrow().get(&layer).copied().expect("the front's mirror");
+        assert!(tag == ms.mirror.tag && rows == n_all, "GPU backend: the MLA back's mirror is not its front's");
+        let o_n = format!("model.layers.{layer}.self_attn.o_proj.weight");
+        let o = t(&o_n);
+        let blocks = |m: usize| m.div_ceil(THREADS as usize).clamp(1, 256);
+        let (gn, go) = (h_n * dvh, blocks(p.hid));
+        let tables = self.tables4(luts);
+        // The back's block: the set, the gate, the core's output, o_proj's dots and stored values, K2M's partials, the
+        // scores, then the words: the gate's 3 at 0, K19's error at 3, o_proj's store six at 4, K18's four a head at 10.
+        let nwords = 10 + 4 * h_n;
+        let wl = packed(&[4 * n_all, 2 * gn, 4 * gn, 8 * p.hid, 4 * p.hid, 32 * go, 8 * n_all, 8 * nwords]);
+        let mut s = self.mla_h.borrow_mut();
+        let bb = s[2].get(&self.dev, &self.retired, wl.end);
+        drop(s);
+        let at = |k: usize| bb + wl.off[k] as Buf;
+        let wo = |k: usize| at(7) + (8 * k) as Buf;
+        {
+            let _t = span("gpu.write");
+            self.dev.write(at(7), &vec![0u8; 8 * nwords]);
+        }
+        let mut read_scores = false;
+        let sel: Vec<usize> = match p.dsa {
+            Some((hh, d)) => {
+                let k = topk.expect("GPU backend: a DSA layer's back is given its top-k");
+                let (keys, _) = self.get_dsa_mirror(layer, ms, d).expect("GPU backend: the key mirror (the host holds every key)");
+                {
+                    let _t = span("gpu.kernel");
+                    self.dev.k19(p.qi, p.wi, keys, n_all, hh, d, at(6), wo(3));
+                }
+                self.stats.dsa_calls.set(self.stats.dsa_calls.get() + 1);
+                if n_all > k {
+                    self.dev.sync();
+                    let (scores, bad): (Vec<i64>, Vec<u64>) = {
+                        let _t = span("gpu.read");
+                        (vec_of(&self.dev.read(at(6), 8 * n_all)), vec_of(&self.dev.read(wo(3), 8)))
+                    };
+                    assert_eq!(bad[0], 0, "GPU backend: K19 refused a score the machine refuses (an indexer key outside the §11 domain, or a score past i64)");
+                    read_scores = true;
+                    self.stats.mla_score_reads.set(self.stats.mla_score_reads.get() + 1);
+                    select(&scores)
+                } else {
+                    (0..n_all).collect()
+                }
+            }
+            None => (0..n_all).collect(),
+        };
+        assert!(!sel.is_empty() && sel.len() <= 2048 && sel.iter().all(|&i| i < n_all), "GPU backend: the MLA core's set is out of its bounds");
+        let att32: Vec<i32> = sel.iter().map(|&i| i as i32).collect();
+        let (hg, ho) = {
+            {
+                let _t = span("gpu.write");
+                self.dev.write(at(0), bytes_of(&att32));
+            }
+            let _t = span("gpu.kernel");
+            let hg = self.dev.sig_gate(p.g, p.g_base, p.g_e, gn, tables[0], at(1), blocks(gn), wo(0), luts);
+            self.dev.k18(p.q, p.q_e, at(0), sel.len(), kp, kr, v, at(1), p.dims, n_all, scale, tables[3], at(2), wo(10), luts);
+            self.k1_sharded(&o_n, &o, at(2), at(3));
+            let parts = K2mParts { found: at(5), gmin: at(5) + (4 * go) as Buf, lo: at(5) + (8 * go) as Buf, hi: at(5) + (16 * go) as Buf };
+            let obs = Af1Obs { base: wo(4), sat: wo(5), amax_lo: wo(6), amax_hi: wo(7), gmin: wo(8), errs: wo(9) };
+            let ho = self.dev.k2m(at(3), self.resident_grids(&o_n, &o, MLA_V_GRID), p.hid, go, &parts, at(4), &obs);
+            self.dev.sync();
+            (hg, ho)
+        };
+        let (rd, vals) = {
+            let _t = span("gpu.read");
+            (self.dev.read(at(7), 8 * nwords), vec_of::<i32>(&self.dev.read(at(4), 4 * p.hid)))
+        };
+        let w64 = |k: usize| u64::from_le_bytes(rd[8 * k..8 * k + 8].try_into().unwrap());
+        if p.dsa.is_some() && !read_scores {
+            assert_eq!(w64(3), 0, "GPU backend: K19 refused a score the machine refuses (an indexer key outside the §11 domain, or a score past i64)");
+        }
+        let mut sites = Sites::new();
+        match hg {
+            Some(x) => sites.merge(x),
+            None => gate_obs_to_sites(&[w64(0), w64(1), w64(2)], &mut sites),
+        }
+        assert!((0..h_n).all(|h| w64(10 + 4 * h + 3) == 0), "GPU backend: K18 hit a bound the machine asserts");
+        sites.lut_domain_clamp += (0..h_n).map(|h| w64(10 + 4 * h + 1)).sum::<u64>();
+        sites.add_fixed_grid_sat("mla_gated", (0..h_n).map(|h| w64(10 + 4 * h + 2)).sum::<u64>());
+        sites.observe_amax_int("mla_logits_q510", (0..h_n).map(|h| w64(10 + 4 * h) as i64).max().unwrap_or(0), -10);
+        let (e, so) = decode_store(&rd, 4, ho);
+        sites.merge(so);
+        self.stats.mla_calls.set(self.stats.mla_calls.get() + 1);
+        self.stats.mla_halves.set(self.stats.mla_halves.get() + 1);
+        Some(MlaBack { out: Af1 { vals, e }, sel, sites })
     }
 
     fn layer_device_chunk(&self, a: LayerChunkArgs<'_, '_>) -> Option<(Vec<Vec<i64>>, Vec<Vec<i64>>, Sites)> {

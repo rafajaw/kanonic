@@ -57,6 +57,7 @@ struct Run {
     k3pdas_calls: u64,
     bf16_groups: u64,
     bf16_stored: u64,
+    mla_halves: u64,
 }
 
 /// The CPU model token by token against the host device in chunks of `sizes` (cycled) over the fixture's first `n`
@@ -164,6 +165,7 @@ fn run_opts(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, bu
         k3pdas_calls: stats.k3pdas_calls.get(),
         bf16_groups: stats.bf16_groups.get(),
         bf16_stored: stats.bf16_stored.get(),
+        mla_halves: stats.mla_halves.get(),
     }
 }
 
@@ -273,17 +275,17 @@ fn a_chunk_from_a_large_state_equals_the_cpu() {
 fn a_chunk_of_one_and_an_armed_fault_take_the_one_token_step() {
     let r = run(&[1], 9, false, None);
     assert_eq!((r.chunk_calls, r.chunk_tokens, r.mla_chunk_calls, r.ffn_chunk_calls), (0, 0, 0, 0), "a chunk of one takes the one-token step");
-    // A one-token MLA pass groups its products by their input: the x group on every MLA layer, the
-    // q-latent group (q_b with the indexer's wq_b) on a DSA layer. Every value and Sites equal the CPU's (`run`).
-    let (mla, dsa) = mla_layers(&load_model_rooted());
-    assert_eq!(r.bf16_groups, 9 * (mla + dsa), "a one-token MLA pass: one group on x, and on a DSA layer one on the q latent");
-    // The products the pass stores to AF1 are stored where they are computed:
-    // q_a, g, q_b and o_proj on every MLA layer, and the indexer's weights_proj and wq_b on a DSA layer.
-    assert_eq!(r.bf16_stored, 9 * (4 * mla + 2 * dsa), "a one-token MLA pass: 4 products stored on the device, 6 on a DSA layer");
+    // A one-token MLA pass runs on the device as ONE chain (`mla_front` + `mla_back`): every MLA layer of every token,
+    // its products and their AF1 stores inside the chain, so no product group and no stored product goes through the
+    // host's round trip. Every value and Sites equal the CPU's (`run`).
+    let (mla, _dsa) = mla_layers(&load_model_rooted());
+    assert_eq!(r.mla_halves, 9 * mla, "a one-token MLA pass: one device chain a layer a token");
+    assert_eq!((r.bf16_groups, r.bf16_stored), (0, 0), "a one-token MLA pass: no product through the host's round trip");
     let f = WeightFault { tensor: "model.layers.1.self_attn.o_proj.weight".into(), row: 3, col: 5, delta: 900 };
     let r = run(&[8], 9, false, Some(f));
     assert_eq!((r.chunk_calls, r.chunk_tokens, r.mla_chunk_calls, r.ffn_chunk_calls), (0, 0, 0, 0), "an armed fault keeps the one-token path");
     assert_eq!(r.bf16_groups, 0, "an armed fault keeps every product one by one (each hook keeps its product)");
+    assert_eq!(r.mla_halves, 0, "an armed fault keeps the MLA pass on the host");
     assert_eq!(r.bf16_stored, 0, "an armed fault stores every product on the host (each hook keeps its product)");
 }
 

@@ -716,6 +716,78 @@ fn write_af1b_vectors(path: &Path) -> Af1bHard {
     h
 }
 
+/// K23 (check_gate.c): the MLA gate (`ops::sig_gate_q115`: AF1 to Q6.9, the sigmoid LUT), the header's sequential form
+/// and the emulated kernel at 1, 3 and 64 blocks, against vectors the MACHINE writes here: its outputs and the two Sites
+/// the conversion records (the "af1_q69" saturations, the "af1_q69_preclamp" maximum), through the fixture's LUT.
+/// Records: lengths 1, 7, 256 and 12,288 (K3.1's h_n·dvh), bases from -40 to 40 (past 2^63 on the Q6.9 grid: the cap),
+/// values to the i32 rails, an all-zero record.
+#[test]
+#[ignore = "needs gcc and g++: the CPU check of K23"]
+fn the_mla_gate_matches_the_machine() {
+    let model = kanonic_dispute::honest::load_model_rooted();
+    let out = root().join("out/gpu");
+    std::fs::create_dir_all(&out).expect("out/gpu");
+    let path = out.join("gate_vectors.bin");
+    let mut buf: Vec<u8> = Vec::new();
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x >> 11
+    };
+    let mut recs: Vec<(Vec<i32>, i32)> = Vec::new();
+    for &n in &[1usize, 7, 256, 12_288] {
+        for &e in &[-40i32, -30, -21, -13, -9, -2, 0, 9, 20, 40] {
+            let vals: Vec<i32> = (0..n).map(|_| {
+                let bits = (next() % 32) as u32;
+                let m = if bits == 0 { 0 } else { (next() as i64 >> (64 - bits - 11)) as i32 };
+                if next() & 1 == 1 { m } else { m.wrapping_neg() }
+            }).collect();
+            recs.push((vals, e));
+        }
+    }
+    recs.push((vec![i32::MAX, i32::MIN, 0, -1, 1], -9));
+    recs.push((vec![0; 64], -13));
+    buf.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+    for v in 0..=u16::MAX {
+        buf.extend_from_slice(&model.luts.sig(v as i16).to_le_bytes());
+    }
+    let (mut saturated, mut capped) = (0usize, 0usize);
+    for (vals, e) in &recs {
+        let mut sites = Sites::new();
+        let want = kanonic_machine::ops::sig_gate_q115(&kanonic_machine::ops::Af1 { vals: vals.clone(), e: *e }, &model.luts, &mut sites);
+        let sat = sites.fixed_grid_by_site.get("af1_q69").copied().unwrap_or(0);
+        let amax = *sites.amax.get("af1_q69_preclamp").expect("the conversion observes its maximum");
+        saturated += usize::from(sat > 0);
+        capped += usize::from(amax == (i64::MAX as f64) * (-9f64).exp2());
+        buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&e.to_le_bytes());
+        for v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for w in &want {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        buf.extend_from_slice(&sat.to_le_bytes());
+        buf.extend_from_slice(&amax.to_le_bytes());
+    }
+    std::fs::write(&path, &buf).expect("write the gate vectors");
+    println!("K23 records: {} ({saturated} with saturations, {capped} at the i64 cap)", recs.len());
+    assert!(saturated > 0 && capped > 0, "the premise: the records reach the saturation and the cap");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("c");
+    let ok = |s: std::process::ExitStatus, what: &str| assert!(s.success(), "{what} failed");
+    let (eo, co, exe) = (out.join("emu_gate.o"), out.join("check_gate.o"), out.join("check_gate"));
+    ok(Command::new("g++").args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&eo).arg(dir.join("emu_kernels.cpp")).status().expect("run g++"), "g++");
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&co).arg(dir.join("check_gate.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&exe).arg(&co).arg(&eo).arg("-lm").status().expect("link"), "the link");
+    for threads in ["32", "256"] {
+        let run = Command::new(&exe).arg(&path).env("K3Q_EMU_THREADS", threads).output().expect("run the K23 check");
+        let text = String::from_utf8_lossy(&run.stdout);
+        println!("K23, {threads} threads a block:\n{text}");
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.contains(" 0 fail") && run.status.success(), "K23 or the header differs from the machine");
+    }
+}
+
 /// K22 (check_kvstore.c): the MLA cache's fixed-base KF19 stores (the cache row, k_pass and v), emulated at 1, 3 and 64
 /// blocks, against the header's encode and the machine's own pre-clamp formula, value by value.
 #[test]

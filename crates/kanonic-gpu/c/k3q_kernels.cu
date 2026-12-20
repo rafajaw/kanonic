@@ -1017,6 +1017,34 @@ extern "C" __global__ void k3q_kv_store(const long long *dots, const int32_t *gr
     if (vm) atomicMax((unsigned *)&w[3] + 1, vm);
 }
 
+// K23: the MLA gate, ops::sig_gate_q115 over n AF1 values (`vals`, the base at `base`): each value to Q6.9
+// (k3q_q69_elem: to_fixed_i16 onto 2^-9, its saturations counted, the running pre-clamp |value| on 2^-9) and through
+// the sigmoid LUT (`sig_t`: 65,536 u16 indexed by the Q6.9 value's bits) into `out`. Grid-strided over the values; into
+// three words the caller zeroed: w[0] the saturations (atomicAdd), w[1] the largest pre-clamp magnitude capped at
+// INT64_MAX (k3q_q69_amax_cap, as the machine's `min(i64::MAX)`; atomicMax), w[2] nonzero if a regrid failed.
+extern "C" __global__ void k3q_sig_gate(const int32_t *vals, const int32_t *base, int n, const uint16_t *sig_t, uint16_t *out,
+                                        unsigned long long *w) {
+    __shared__ unsigned long long u_s[K3Q_THREADS], a_s[K3Q_THREADS];
+    int t = threadIdx.x, e = base[0], err = 0;
+    uint64_t sat = 0;
+    k3q_i128 amax = {0, 0};
+    for (int i = (int)(blockIdx.x * blockDim.x) + t; i < n; i += (int)(gridDim.x * blockDim.x)) {
+        int16_t q;
+        k3q_q69_elem(vals[i], e, &q, &sat, &amax, &err);
+        out[i] = sig_t[(uint16_t)q];
+    }
+    a_s[t] = (unsigned long long)k3q_q69_amax_cap(amax);
+    __syncthreads();
+    for (int r = blockDim.x / 2; r > 0; r >>= 1) {
+        if (t < r && a_s[t + r] > a_s[t]) a_s[t] = a_s[t + r];
+        __syncthreads();
+    }
+    if (t == 0 && a_s[0]) atomicMax(&w[1], a_s[0]);
+    unsigned long long st = k3q_block_sum64(u_s, (unsigned long long)sat);
+    if (t == 0 && st) atomicAdd(&w[0], st);
+    if (err) atomicMax((unsigned *)&w[2], 1u);
+}
+
 // K3PDAS: K3PDAM with its items derived on the card from the router's selection, so no table crosses the bus and the
 // host does not read `sel` mid-layer. `table` holds, for each expert e of the layer and matrix m (w1, w3, w2), the
 // resident tensor's codes, scale exponents and form at table[3·(3e + m)], [+1] and [+2] (nonzero: packed codes on

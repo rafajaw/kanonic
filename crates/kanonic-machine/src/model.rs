@@ -422,6 +422,51 @@ pub struct MlaAppendArgs<'a> {
     pub dims: (usize, usize, usize, usize),
 }
 
+/// [`MatmulBackend::mla_front`]'s arguments: an MLA layer's pass up to its cache row and the row's derived k_pass / v
+/// (spec §6.5, the machine's `mla_step`), for the device to run as ONE chain. `xn` is the input norm's store (on
+/// `RMS_OUT_GRID`), `ms` the layer's state with its rows BEFORE this position's, `tensor` the dense tensors by name (no
+/// fault is armed when it is called), `dims` (h_n, dn, dr, dvh), and on a DSA layer `dsa` the indexer's (heads, head
+/// dim, top-k).
+pub struct MlaFrontArgs<'a, 'm> {
+    pub layer: usize,
+    pub xn: &'a [i32],
+    pub ms: &'a mut crate::state::MlaLayerState,
+    pub tensor: &'a dyn Fn(&str) -> std::borrow::Cow<'m, Int16Tensor>,
+    pub dims: (usize, usize, usize, usize),
+    pub kv_lora: usize,
+    pub dsa: Option<(usize, usize, usize)>,
+}
+
+/// What [`MatmulBackend::mla_front`] hands back: the new position's cache row (stored KF19: `c_kv`, `k_rot`), on a DSA
+/// layer the indexer key's raw product (the machine makes the key: `Model::make_dsa_key`), and the Sites of everything
+/// the front ran. The row's k_pass / v are on the device only, as after `mla_append`.
+pub struct MlaFront {
+    pub c_kv: Vec<i32>,
+    pub k_rot: Vec<i32>,
+    pub wk: Option<crate::ops::RawRows>,
+    pub sites: Sites,
+}
+
+/// [`MatmulBackend::mla_back`]'s arguments: the same layer, its state with the new row and (a DSA layer) the new key
+/// pushed, the dense tensors by name, the indexer's top-k (`None`: not a DSA layer, every position attends), the machine's selection over the
+/// scores (`Model::dsa_selected`, asked only past top-k), the core's scale and the LUTs.
+pub struct MlaBackArgs<'a, 'm> {
+    pub layer: usize,
+    pub ms: &'a mut crate::state::MlaLayerState,
+    pub tensor: &'a dyn Fn(&str) -> std::borrow::Cow<'m, Int16Tensor>,
+    pub topk: Option<usize>,
+    pub select: &'a dyn Fn(&[i64]) -> Vec<usize>,
+    pub scale: i64,
+    pub luts: &'a crate::lut::Luts,
+}
+
+/// What [`MatmulBackend::mla_back`] hands back: the half's output (`o_proj`'s AF1 store), the selected set, the Sites.
+pub struct MlaBack {
+    pub out: Af1,
+    pub sel: Vec<usize>,
+    pub sites: Sites,
+}
+
 pub trait MatmulBackend {
     fn bf16(&self, name: &str, w: &kanonic_load::weights::Int16Tensor, x: &Af1) -> Option<crate::ops::RawRows>;
     /// Several BF16 products at once, each exactly what `bf16` returns, for a chunked prefill. `None` (the default)
@@ -536,6 +581,20 @@ pub trait MatmulBackend {
     /// machine keeps the row's `k_pass`/`v` EMPTY on its side, and a CPU path that reads them derives them again first
     /// ([`Model::hydrate_mla_rows`]). `None` (the default) lets the machine derive the row.
     fn mla_append(&self, _a: MlaAppendArgs<'_>) -> Option<Sites> {
+        None
+    }
+    /// An MLA layer's pass on the device, in two calls with the machine between them. The FRONT: the
+    /// products on `xn` (q_a, kv_a, the gate's g, a DSA layer's wk and weights_proj) and their stores, q_a's norm, the
+    /// products on the q latent (q_b, wq_b) and their stores, the cache row's stores (k_rot into the mirror), and the
+    /// row's k_pass / v into the mirror (as `mla_append`). The machine then makes the indexer key from `wk` and pushes
+    /// the row and the key; the BACK: the key into the device's key mirror and its scores, the selection (the machine's
+    /// `select`, past top-k only), the gate, the core and `o_proj`. `None` from the front (the default) lets the machine
+    /// run the pass; a front taken is followed by its back, which then must answer.
+    fn mla_front(&self, _a: MlaFrontArgs<'_, '_>) -> Option<MlaFront> {
+        None
+    }
+    /// The back of [`MatmulBackend::mla_front`].
+    fn mla_back(&self, _a: MlaBackArgs<'_, '_>) -> Option<MlaBack> {
         None
     }
     /// A DSA layer's indexer scores (`ops::dsa_score` of every cached position) on the device, the keys
@@ -1733,7 +1792,11 @@ impl Model {
 
     /// [`Model::mla_cache_row`] from its `kv_a_proj_with_mqa` product: the row split, each half stored KF19, and its Sites.
     fn encode_cache_row(&self, craw: &crate::ops::RawRows, sites: &mut Sites) -> (Vec<i32>, Vec<i32>) {
-        let (kv_lora, dr) = (self.cfg.kv_lora_rank, self.cfg.qk_rope_head_dim);
+        Self::store_cache_row(craw, self.cfg.kv_lora_rank, self.cfg.qk_rope_head_dim, sites)
+    }
+
+    /// [`Model::encode_cache_row`] at `kv_lora` + `dr` (a device's host twin calls it too).
+    pub fn store_cache_row(craw: &crate::ops::RawRows, kv_lora: usize, dr: usize, sites: &mut Sites) -> (Vec<i32>, Vec<i32>) {
         // Pre-clamp amax survey for the ⟨calib⟩ cache grid (spec §2.5, static
         // grids are frozen from this measurement).
         // The site's largest value observed once, as the per-value loop's maximum.
@@ -1801,6 +1864,9 @@ impl Model {
         let cfg = &self.cfg;
         let (h_n, dn, dvh) = (cfg.num_attention_heads, cfg.qk_nope_head_dim, cfg.v_head_dim);
         let pre = format!("model.layers.{l}.self_attn.");
+        if let Some(out) = self.mla_step_device(l, xn, ms, sites) {
+            return out;
+        }
         let xa = Af1 {
             vals: xn.to_vec(),
             e: RMS_OUT_GRID,
@@ -1909,6 +1975,55 @@ impl Model {
             e: MLA_V_GRID,
         };
         self.dots_bf16_stored(&[format!("{pre}o_proj.weight")], &o_in, false, &[true])[0].to_af1(sites)
+    }
+
+    /// [`Model::mla_step`] on the device when the backend takes it ([`MatmulBackend::mla_front`] and
+    /// [`MatmulBackend::mla_back`]), the machine's own steps between the two: the row pushed (k_pass / v held by the
+    /// device), the indexer key made from its product (`make_dsa_key`) and pushed, the selection (`dsa_selected`) past
+    /// top-k, `sel` kept. The values and the Sites are the host pass's. `None`: the host pass runs.
+    fn mla_step_device(&self, l: usize, xn: &[i32], ms: &mut MlaLayerState, sites: &mut Sites) -> Option<Af1> {
+        let b = self.backend()?;
+        if !self.device_hooks_ok() || ms.lazy_kv {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let pre = format!("model.layers.{l}.self_attn.");
+        let dims = (cfg.num_attention_heads, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim);
+        let dsa = cfg.is_dsa(l).then(|| cfg.dsa.as_ref().expect("a DSA layer has a dsa_config"));
+        let tensor = |name: &str| self.tf(name);
+        let front = b.mla_front(MlaFrontArgs {
+            layer: l,
+            xn,
+            ms: &mut *ms,
+            tensor: &tensor,
+            dims,
+            kv_lora: cfg.kv_lora_rank,
+            dsa: dsa.map(|d| (d.index_num_heads, d.index_head_dim, d.index_topk)),
+        })?;
+        sites.merge(front.sites);
+        ms.c_kv.push(front.c_kv);
+        ms.k_rot.push(front.k_rot);
+        ms.k_pass.push(Vec::new());
+        ms.v.push(Vec::new());
+        let topk = match (dsa, front.wk) {
+            (Some(d), Some(wk)) => {
+                let ki = self.make_dsa_key(&pre, &wk, d.index_num_heads, d.index_head_dim, sites);
+                ms.idx_k.push(ki);
+                Some(d.index_topk)
+            }
+            (None, None) => None,
+            _ => panic!("GPU backend: the MLA front's indexer product does not match the layer's kind"),
+        };
+        let select = |scores: &[i64]| self.dsa_selected(l, scores, topk.expect("a selection only at a DSA layer")).1;
+        let back = b
+            .mla_back(MlaBackArgs { layer: l, ms: &mut *ms, tensor: &tensor, topk, select: &select, scale: self.mla_scale_q15, luts: &self.luts })
+            .expect("GPU backend: an MLA pass's back declined after its front was taken");
+        if topk.is_some() {
+            self.dsa_rows_scored.set(self.dsa_rows_scored.get() + ms.idx_k.len() as u64);
+        }
+        sites.merge(back.sites);
+        ms.sel = back.sel;
+        Some(back.out)
     }
 
     /// The rest of an MLA pass once its cache row is appended and `S_t` chosen, ONE implementation for

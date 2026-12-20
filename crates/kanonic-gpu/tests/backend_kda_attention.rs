@@ -92,6 +92,8 @@ fn run_pair_from(fault: Option<(usize, usize, WeightFault)>, big_state: bool) ->
     MLA_CALLS.with(|c| c.set(stats.mla_calls.get()));
     MLA_ROWS.with(|c| c.set(stats.mla_rows.get()));
     MLA_APPENDS.with(|c| c.set(stats.mla_appends.get()));
+    MLA_HALVES.with(|c| c.set(stats.mla_halves.get()));
+    MLA_SCORE_READS.with(|c| c.set(stats.mla_score_reads.get()));
     DSA_CALLS.with(|c| c.set(stats.dsa_calls.get()));
     DSA_ROWS.with(|c| c.set(stats.dsa_rows.get()));
     ((stats.katt_calls.get(), stats.kda_syncs.get()), si1.kda_state_sat)
@@ -108,6 +110,9 @@ thread_local! {
     static MLA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The last run's MLA rows derived on the device into their mirrors (`mla_append`).
     static MLA_APPENDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The last run's MLA passes on the device as one chain (`mla_front` + `mla_back`), and those that read their scores.
+    static MLA_HALVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MLA_SCORE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MLA_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The last run's DSA score sets on the device, and the keys uploaded to their mirrors.
     static DSA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -136,6 +141,10 @@ fn the_mla_core_runs_on_the_device_over_an_appended_mirror() {
     assert_eq!(MLA_CALLS.with(|c| c.get()), N as u64 * ml, "every MLA layer's every token on the device");
     assert_eq!(MLA_APPENDS.with(|c| c.get()), N as u64 * ml, "the mirror appended on the device: one row a layer a token");
     assert_eq!(MLA_ROWS.with(|c| c.get()), 0, "no row uploaded");
+    // Every MLA pass as one device chain. The fixture's top-k is past N, so every position attends and
+    // no pass reads its scores (`with_a_small_top_k_the_device_scores_select_equal` reads them).
+    assert_eq!(MLA_HALVES.with(|c| c.get()), N as u64 * ml, "every MLA pass on the device as one chain");
+    assert_eq!(MLA_SCORE_READS.with(|c| c.get()), 0, "no score read below top-k");
 }
 
 /// Every DSA layer's indexer scores on the device (K19's host twin over the key mirror), EQUAL to the
@@ -175,6 +184,10 @@ fn with_a_small_top_k_the_device_scores_select_equal() {
     let sels: Vec<usize> = s2.layers.iter().filter_map(|ls| if let LayerState::Mla(ms) = ls { (!ms.idx_k.is_empty()).then_some(ms.sel.len()) } else { None }).collect();
     assert_eq!(sels, vec![2; dl], "the premise: the last token selected 2 of {N} positions at every DSA layer");
     assert_eq!(stats.dsa_calls.get(), (N * dl) as u64, "every DSA token on the device");
+    // Every MLA pass as one device chain; a DSA pass reads its scores and the machine selects from the
+    // third token on (its cache past top-k 2).
+    assert_eq!(stats.mla_halves.get(), (N * mla_layers(&cpu)) as u64, "every MLA pass on the device as one chain");
+    assert_eq!(stats.mla_score_reads.get(), ((N - 2) * dl) as u64, "a DSA pass reads its scores past top-k only");
 }
 
 /// ANOTHER STATE on the same device. At token `at` the device state is synced, cloned, and the CLONE steps first
