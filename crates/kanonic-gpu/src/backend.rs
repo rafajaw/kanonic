@@ -3552,9 +3552,9 @@ impl<D: Device> GpuBackend<D> {
         if let Some(g) = grouped {
             let r = {
                 let _t = span("gpu.read");
-                self.tx_read(g.blk + g.lay.off[2] as Buf, g.lay.off[11] + 4 * g.rows2 - g.lay.off[2])
+                self.tx_read(g.blk + g.lay.off[2] as Buf, g.lay.off[11] - g.lay.off[2])
             };
-            let (_, es) = self.experts_decode(&r, g);
+            let es = self.experts_decode_sites(&r, g);
             sites.merge(es);
             // One middle a token, as the one-token step counts them (`experts_decode` counted one).
             self.stats.mid_calls.set(self.stats.mid_calls.get() + n as u64 - 1);
@@ -3828,15 +3828,33 @@ impl<D: Device> GpuBackend<D> {
         self.experts_decode(&r, pend)
     }
 
+    /// [`Self::experts_finish`] for a caller that keeps only the Sites (the whole-layer step, whose aggregation reads
+    /// the w2 outputs on the device): the block's words up to the outputs, which are NOT read back (at K3.1 16 × 3,584
+    /// × 4 bytes a MoE layer).
+    fn experts_finish_sites(&self, pend: ExpPending) -> Sites {
+        let _t = span("gpu.read");
+        let r = self.tx_read(pend.blk + pend.lay.off[2] as Buf, pend.lay.off[11] - pend.lay.off[2]);
+        self.experts_decode_sites(&r, pend)
+    }
+
     /// A launched expert chain's block (`r`: from its slot 2 through its outputs) into the w2 outputs' AF1 and the Sites,
     /// as [`Self::experts_finish`] reads them: ONE decoding for the one-token chain and each token of the chunked step.
     fn experts_decode(&self, r: &[u8], pend: ExpPending) -> (Vec<Af1>, Sites) {
-        let ExpPending { lay, e, n2, rows2, host_sites, host_sites2, .. } = pend;
+        let (o11, o4, e, n2, rows2) = (pend.lay.off[11] - pend.lay.off[2], pend.lay.off[4] - pend.lay.off[2], pend.e, pend.n2, pend.rows2);
+        let vals: Vec<i32> = vec_of(&r[o11..o11 + 4 * rows2]);
+        let bases: Vec<i32> = vec_of(&r[o4..o4 + 4 * e]);
+        let sites = self.experts_decode_sites(r, pend);
+        let out: Vec<Af1> = (0..e).map(|k| Af1 { vals: vals[k * n2..(k + 1) * n2].to_vec(), e: bases[k] }).collect();
+        (out, sites)
+    }
+
+    /// The Sites of a launched expert chain's block (`r`: from its slot 2, at least up to its outputs), and the chain's
+    /// counts: [`Self::experts_decode`]'s, for a caller that does not read the outputs.
+    fn experts_decode_sites(&self, r: &[u8], pend: ExpPending) -> Sites {
+        let ExpPending { lay, e, host_sites, host_sites2, .. } = pend;
         let sl = |k: usize, len: usize| &r[lay.off[k] - lay.off[2]..lay.off[k] - lay.off[2] + len];
-        let vals: Vec<i32> = vec_of(sl(11, 4 * rows2));
         let aw = sl(10, 16);
         let (spread, hits) = (u32::from_le_bytes(aw[0..4].try_into().unwrap()), u64::from_le_bytes(aw[8..16].try_into().unwrap()));
-        let bases: Vec<i32> = vec_of(sl(4, 4 * e));
         let mut sites = match host_sites {
             Some(s) => s,
             None => {
@@ -3866,10 +3884,9 @@ impl<D: Device> GpuBackend<D> {
         // The products' alignment Sites, with `Sites::merge`'s rule (the spread by max, the hits by sum).
         sites.max_align_spread = sites.max_align_spread.max(spread);
         sites.align_clamp_hits += hits;
-        let out: Vec<Af1> = (0..e).map(|k| Af1 { vals: vals[k * n2..(k + 1) * n2].to_vec(), e: bases[k] }).collect();
         self.stats.expert_calls.set(self.stats.expert_calls.get() + 3 * e as u64);
         self.stats.mid_calls.set(self.stats.mid_calls.get() + 1);
-        (out, sites)
+        sites
     }
 
     /// LAUNCHES the chained dense MLP (the shared expert; layer 0's FFN) on `x`, the host's or one already on
@@ -5153,7 +5170,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             Some(k) => self.kda_attention_finish(k).1,
             None => Sites::new(),
         };
-        let (_, exp_sites) = self.experts_finish(ep.expect("launched"));
+        let exp_sites = self.experts_finish_sites(ep.expect("launched"));
         let (_, dense_sites) = self.dense_finish(dp.expect("launched"));
         let mut sites = Sites::new();
         for x in [katt_sites, exp_sites, dense_sites] {
