@@ -1459,6 +1459,67 @@ extern "C" __global__ void k3q_k13m_weights(const long long *r, const int32_t *s
     k3q_k13m_weights_at(r, sel, k, renorm, G, part, w, obs, errs);
 }
 
+// K13F: K13M in ONE launch of ONE block. It computes the scores (into r, and the keys r + bias into shared memory), the
+// selection ranked in two stages, and the weights. Each expert's grid is e_rows[i] + *gbase (the gate's row exponents and
+// its input's base), so no `grids_from_base` launch comes first.
+// - Stage 1 ranks each expert within its group of gs = ⌈n / 8⌉ (k3q_router_rank's order: the key descending, ties to the
+//   lower index). The experts whose group rank is below k are the candidates, at most 8·k.
+// - Stage 2 ranks each candidate among the candidates; sel[rank] for rank < k.
+// - The order is strict and total. For an expert in the global top k, every expert above it is in the global top k,
+//   hence in its own group's top k, hence a candidate. So a top-k expert's candidate rank is its global rank, and any
+//   other candidate ranks k or more.
+// - K3.1: 8·112² + 128² = 116,736 comparisons, against K13M's 896² = 802,816.
+// The bounds (n <= K3Q_K13F_NMAX, k <= K3Q_K13F_KMAX) are the caller's (CudaDevice takes K13M beyond them).
+#define K3Q_K13F_NMAX 1024
+#define K3Q_K13F_KMAX 32
+#define K3Q_K13F_GROUPS 8
+extern "C" __global__ void k3q_k13f(const long long *dots, const int32_t *e_rows, const int32_t *gbase, int n,
+                                    const long long *bias, int k, int renorm, const uint16_t *sig, long long *r, int32_t *sel,
+                                    long long *w, unsigned long long *obs, int *errs) {
+    __shared__ long long key_s[K3Q_K13F_NMAX];
+    __shared__ int cand_s[K3Q_K13F_GROUPS * K3Q_K13F_KMAX];
+    __shared__ unsigned long long u_s[K3Q_THREADS];
+    int t = threadIdx.x, err = 0;
+    int32_t gb = *gbase;
+    uint64_t clamp = 0;
+    for (int i = t; i < n; i += blockDim.x) {
+        long long ri = (long long)k3q_router_score((int64_t)dots[i], e_rows[i] + gb, sig, &clamp, &err);
+        r[i] = ri;
+        key_s[i] = ri + bias[i];
+    }
+    int nc = K3Q_K13F_GROUPS * k;
+    for (int c = t; c < nc; c += blockDim.x) cand_s[c] = -1;
+    unsigned long long cl = k3q_block_sum64(u_s, (unsigned long long)clamp); /* its barriers also order key_s, cand_s */
+    if (t == 0) obs[0] = cl;
+    int gs = (n + K3Q_K13F_GROUPS - 1) / K3Q_K13F_GROUPS;
+    for (int i = t; i < n; i += blockDim.x) {
+        int lo = (i / gs) * gs, hi = lo + gs < n ? lo + gs : n, rank = 0;
+        long long key = key_s[i];
+        for (int j = lo; j < hi; j++) {
+            long long kj = key_s[j];
+            if (kj > key || (kj == key && j < i)) rank++;
+        }
+        if (rank < k) cand_s[(i / gs) * k + rank] = i;
+    }
+    __syncthreads();
+    for (int c = t; c < nc; c += blockDim.x) {
+        int i = cand_s[c];
+        if (i < 0) continue;
+        long long key = key_s[i];
+        int rank = 0;
+        for (int c2 = 0; c2 < nc; c2++) {
+            int j = cand_s[c2];
+            if (j < 0) continue;
+            long long kj = key_s[j];
+            if (kj > key || (kj == key && j < i)) rank++;
+        }
+        if (rank < k) sel[rank] = i;
+    }
+    __syncthreads();
+    if (t == 0) k3q_router_weights((const int64_t *)r, sel, k, renorm, (int64_t *)w, &err);
+    if (err) atomicOr(errs, 1);
+}
+
 // K13MB: K13M over `vecs` vectors in the same three launches, as K12B: vector v = blockIdx.x / G in the
 // score and rank passes (vecs·G blocks), a block a vector in the weights pass; each argument at its base plus v times its
 // byte stride (a stride of 0 shares an argument: the chunk's row grids and bias are every token's).

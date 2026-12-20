@@ -59,7 +59,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 43] = [
+pub const PINS: [(&str, &str, u64); 44] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -89,6 +89,7 @@ pub const PINS: [(&str, &str, u64); 43] = [
     ("mix", "K12B", 48),
     ("moe", "K13", 6),
     ("moe", "K13M", 24),
+    ("moe", "K13F", 24),
     ("moe", "K13MB", 48),
     ("moe", "K14", 8),
     ("moe", "K14M", 32),
@@ -1363,11 +1364,18 @@ fn run_moe<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
                 }
                 let (bias, want_r) = (f.i64s(n).map_err(bad)?, f.i64s(n).map_err(bad)?);
                 let (want_sel, want_w, clamp) = (f.i32s(k).map_err(bad)?, f.i64s(k).map_err(bad)?, f.u64().map_err(bad)?);
-                let once = |kernel: &'static str, blocks: Option<usize>| -> Result<(), String> {
+                // `fused`: the router a card runs in the layer step, K13F on the rows form (its grids as row exponents and a
+                // base); otherwise K13 (one block) or K13M (`blocks`).
+                let once = |kernel: &'static str, blocks: Option<usize>, fused: bool| -> Result<(), String> {
                     let (bd, bg, bb) = (r.up(&dots), r.up(&grids), r.up(&bias));
                     let (ro, sel, w, obs, errs) = (r.zeros(8 * n), r.zeros(4 * k), r.zeros(8 * k), r.zeros(8), r.zeros(8));
+                    r.dev.set_fused_router(fused);
                     let sites = match blocks {
                         None => r.dev.k13(bd, bg, bb, n, k, renorm, table, ro, sel, w, obs, errs, &luts),
+                        Some(g) if fused => {
+                            let (er, gb) = get_rows_form(r, &grids);
+                            r.dev.k13m_rows(bd, er, gb, r.zeros(4 * n), bb, n, k, renorm, table, g, r.zeros(8 * g), ro, sel, w, obs, errs, &luts)
+                        }
                         Some(g) => r.dev.k13m(bd, bg, bb, n, k, renorm, table, g, r.zeros(8 * g), ro, sel, w, obs, errs, &luts),
                     };
                     r.dev.sync();
@@ -1445,8 +1453,9 @@ fn run_moe<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
                     }
                     Ok(())
                 };
-                once("K13", None)
-                    .and_then(|()| MULTI_G.iter().try_for_each(|&g| once("K13M", Some(g)).map_err(|e| format!("{e} (at {g} blocks)"))))
+                once("K13", None, false)
+                    .and_then(|()| MULTI_G.iter().try_for_each(|&g| once("K13M", Some(g), false).map_err(|e| format!("{e} (at {g} blocks)"))))
+                    .and_then(|()| MULTI_G.iter().try_for_each(|&g| once("K13F", Some(g), true).map_err(|e| format!("{e} (at {g} blocks)"))))
                     .and_then(|()| batched())
             }
             b'A' | b'X' => {

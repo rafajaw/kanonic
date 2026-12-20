@@ -2107,11 +2107,25 @@ fn the_moe_glue_matches_the_machine() {
     ok(Command::new("g++").args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&eo).arg(dir.join("emu_kernels.cpp")).status().expect("run g++"), "g++");
     ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DK3Q_EMULATE", "-c", "-o"]).arg(&co).arg(&c).status().expect("run gcc"), "gcc");
     ok(Command::new("g++").arg("-pthread").arg("-o").arg(&emu).arg(&co).arg(&eo).arg("-lm").status().expect("link"), "the link");
+    // K3Q_EMU_K13F=1: the multi-block router through K13F's one launch (the rows form) instead of K13M's three.
+    for (k13f, name) in [("0", "K13M"), ("1", "K13F")] {
+        for threads in ["32", "256"] {
+            let run = Command::new(&emu).arg(&vectors).env("K3Q_EMU_THREADS", threads).env("K3Q_EMU_K13F", k13f).output().expect("run the emulated K13/K14/K15");
+            let text = String::from_utf8_lossy(&run.stdout);
+            println!("emulated K13/K14/K15 (the multi-block router as {name}), {threads} threads a block:\n{text}");
+            assert!(text.contains("(the header and the emulated kernels)") && text.contains("MOE_FAILS: 0") && run.status.success(), "the emulated MoE kernels ({name}) differ from the machine");
+        }
+    }
+    // K13F against K13M where the machine's records are few: sizes, top k, ties across groups (check_k13f.c).
+    let (ko, kemu) = (out.join("check_k13f.o"), out.join("check_k13f"));
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&ko).arg(dir.join("check_k13f.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&kemu).arg(&ko).arg(&eo).status().expect("link"), "the link");
     for threads in ["32", "256"] {
-        let run = Command::new(&emu).arg(&vectors).env("K3Q_EMU_THREADS", threads).output().expect("run the emulated K13/K14/K15");
+        let run = Command::new(&kemu).env("K3Q_EMU_THREADS", threads).output().expect("run the K13F edge check");
         let text = String::from_utf8_lossy(&run.stdout);
-        println!("emulated K13/K14/K15, {threads} threads a block:\n{text}");
-        assert!(text.contains("(the header and the emulated kernels)") && text.contains("MOE_FAILS: 0") && run.status.success(), "the emulated MoE kernels differ from the machine");
+        println!("K13F against K13M, {threads} threads a block:\n{text}");
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.contains(" 0 fail") && run.status.success(), "K13F and K13M part");
     }
     // The same checker through the CUDA shim built in host mode.
     shim_host_check(&co, &out.join("check_moe_shim"), &vectors, "MOE_FAILS: 0");

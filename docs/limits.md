@@ -133,7 +133,7 @@ cards ([results](results.md)). The C kernels are checked against the machine by 
   dsa), written by the emulation's tests from the machine's own functions. The open path authenticates them against a
   manifest compiled into the binary (each set's BLAKE3 digest and length) before the driver is touched, then runs every
   record through the opened module's own kernels and compares every output, counter and observation the records hold.
-  A device is returned only when nothing differs and each kernel compared its pinned count (`kanonic_gpu::qualify`: 43
+  A device is returned only when nothing differs and each kernel compared its pinned count (`kanonic_gpu::qualify`: 44
   pins on a card); its buffers peak at about 6 MB on the device and are all freed before the device is returned. A set
   that is absent or altered, a symbol that does not load, a kernel that compared nothing and a device failure each
   leave no device: a claim stops, and the verifier rules on the CPU. The MoE middle (K5) and the KDA recurrence (K6)

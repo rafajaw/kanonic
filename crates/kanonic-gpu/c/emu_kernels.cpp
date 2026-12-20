@@ -570,9 +570,27 @@ extern "C" void emu_aggregate_multib(const int64_t *w, int ws, const int32_t *va
     });
 }
 
-// K13M: the router over G blocks, three launches; errs zeroed here.
+// K13F: the router in ONE launch of one block, its grids as the row exponents and a base; errs zeroed here.
+extern "C" void emu_router_fused(const int64_t *dots, const int32_t *e_rows, int32_t gbase, const int64_t *bias, int n, int k,
+                                 int renorm, const uint16_t *sig, int64_t *r, int32_t *sel, int64_t *w, uint64_t *obs, int *errs) {
+    errs[0] = 0;
+    emu_launch(1u, [&] {
+        k3q_k13f((const long long *)dots, e_rows, &gbase, n, (const long long *)bias, k, renorm, sig, (long long *)r, sel,
+                 (long long *)w, (unsigned long long *)obs, errs);
+    });
+}
+
+// K13M: the router over G blocks, three launches; errs zeroed here. With K3Q_EMU_K13F=1 in the environment, K13F's one
+// launch instead (G unused; its grids given as row exponents, each grid minus 37, and a base of 37).
 extern "C" void emu_router_multi(const int64_t *dots, const int32_t *grids, const int64_t *bias, int n, int k, int renorm,
                                  const uint16_t *sig, int G, int64_t *r, int32_t *sel, int64_t *w, uint64_t *obs, int *errs) {
+    const char *f = std::getenv("K3Q_EMU_K13F");
+    if (f && f[0] == '1') {
+        std::vector<int32_t> er((size_t)n);
+        for (int i = 0; i < n; i++) er[(size_t)i] = grids[i] - 37;
+        emu_router_fused(dots, er.data(), 37, bias, n, k, renorm, sig, r, sel, w, obs, errs);
+        return;
+    }
     std::vector<unsigned long long> part((size_t)G);
     errs[0] = 0;
     emu_launch((unsigned)G, [&] { k3q_k13m_score((const long long *)dots, grids, n, sig, (long long *)r, part.data(), errs); });

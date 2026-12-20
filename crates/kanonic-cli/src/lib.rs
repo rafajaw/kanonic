@@ -182,7 +182,7 @@ pub(crate) fn apply_run_flags(a: &std::collections::BTreeMap<String, String>, to
 
 /// The names only the TESTS read (`docs/cli.md`): set, they change nothing in this binary.
 const TEST_SWITCHES: &[&str] = &[
-    "K3Q_EMU_K2F", "K3Q_EMU_THREADS", "K3Q_EXPERTS", "K3Q_K31_CKPT", "K3Q_K31_CONFIG", "K3Q_K31_FETCH", "K3Q_K31_HALF", "K3Q_K31_KEEP",
+    "K3Q_EMU_K13F", "K3Q_EMU_K2F", "K3Q_EMU_THREADS", "K3Q_EXPERTS", "K3Q_K31_CKPT", "K3Q_K31_CONFIG", "K3Q_K31_FETCH", "K3Q_K31_HALF", "K3Q_K31_KEEP",
     "K3Q_K31_PIECE", "K3Q_K31_TIKTOKEN", "K3Q_K31_TOKENIZER_CONFIG", "K3Q_K31_TOKENIZER_VECTORS", "K3Q_LAYER", "K3Q_PASSES",
     "K3Q_SHARD_DIR", "K3Q_SHIM_HOST", "K3Q_EXACT_ONLY",
 ];

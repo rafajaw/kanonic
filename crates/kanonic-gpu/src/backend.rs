@@ -213,6 +213,9 @@ pub trait Device {
     /// A/B (`--gpu-off k2f`). Both give the machine's bytes; the qualification checks both at open. A device that
     /// computes on the host (this default) has one store.
     fn set_fused_store(&self, _on: bool) {}
+    /// Route through K13F (ONE launch, the ranking in two stages) when `on`, through `grids_from_base` and K13M's three
+    /// launches otherwise (`--gpu-off k13f`). A device that computes on the host (this default) has one router.
+    fn set_fused_router(&self, _on: bool) {}
     /// K5: `experts` MoE middles, expert k's batch-1 rows at `gd`/`gg` and `ud`/`ug` + k·n, its MXFP8
     /// activation written to `ahat` + k·n and `se` + k·n/32. A device that computes on the host returns the Sites the
     /// conversions recorded; a GPU launches without waiting, returns `None`, and leaves `k3q_mid_stats` per expert in
@@ -351,6 +354,15 @@ pub trait Device {
     #[allow(clippy::too_many_arguments)]
     fn k13(&self, dots: Buf, grids: Buf, bias: Buf, n: usize, k: usize, renorm: bool, sig: Buf, r: Buf, sel: Buf, w: Buf,
            obs: Buf, errs: Buf, luts: &Luts) -> Option<Sites>;
+    /// The router with each expert's grid `e_rows[i] + *gbase` (the gate's row exponents and its input's base on the
+    /// device); `grids` is n i32 of scratch. This default writes the grids there (`grids_from_base`) and routes through
+    /// [`Device::k13m`]; a card on its fused router runs K13F instead (no launch before it, one for the router).
+    #[allow(clippy::too_many_arguments)]
+    fn k13m_rows(&self, dots: Buf, e_rows: Buf, gbase: Buf, grids: Buf, bias: Buf, n: usize, k: usize, renorm: bool, sig: Buf, g: usize,
+                 part: Buf, r: Buf, sel: Buf, w: Buf, obs: Buf, errs: Buf, luts: &Luts) -> Option<Sites> {
+        self.grids_from_base(e_rows, gbase, n, grids);
+        self.k13m(dots, grids, bias, n, k, renorm, sig, g, part, r, sel, w, obs, errs, luts)
+    }
     /// K13M: K13 over `g` blocks (three launches), the same outputs and observation word; scratch `part`
     /// 8·g bytes. A device that computes on the host (this default) runs K13.
     #[allow(clippy::too_many_arguments)]
@@ -885,6 +897,10 @@ pub struct CudaDevice {
     k2fb: *mut c_void,
     k2fr: *mut c_void,
     fused_store: Cell<bool>,
+    /// K13F: the router in one launch (rows form); taken while `fused_router` holds (the default) and the shape is within
+    /// its bounds (n <= 1,024 experts, k <= 32).
+    k13f: *mut c_void,
+    fused_router: Cell<bool>,
     k3a: *mut c_void,
     kpl: *mut c_void,
     k3pda: *mut c_void,
@@ -965,6 +981,7 @@ impl CudaDevice {
         let k2m = [cu.function(m, "k3q_k2m_grid")?, cu.function(m, "k3q_k2m_amax")?, cu.function(m, "k3q_k2m_encode")?];
         let k2mb = [cu.function(m, "k3q_k2mb_grid")?, cu.function(m, "k3q_k2mb_amax")?, cu.function(m, "k3q_k2mb_encode")?];
         let (k2f, k2fb, k2fr) = (cu.function(m, "k3q_k2f")?, cu.function(m, "k3q_k2fb")?, cu.function(m, "k3q_k2fr")?);
+        let k13f = cu.function(m, "k3q_k13f")?;
         let knm = [cu.function(m, "k3q_knm_sumsq")?, cu.function(m, "k3q_knm_elems")?, cu.function(m, "k3q_knm_final")?];
         let k11m = [cu.function(m, "k3q_k11m_parts")?, cu.function(m, "k3q_k11m_score")?, cu.function(m, "k3q_k11m_out")?];
         let k14m = [cu.function(m, "k3q_aggm_nz")?, cu.function(m, "k3q_aggm_acc")?, cu.function(m, "k3q_aggm_store")?];
@@ -980,7 +997,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1413,6 +1430,24 @@ impl Device for CudaDevice {
     }
     fn set_fused_store(&self, on: bool) {
         self.fused_store.set(on);
+    }
+    fn set_fused_router(&self, on: bool) {
+        self.fused_router.set(on);
+    }
+    fn k13m_rows(&self, dots: Buf, e_rows: Buf, gbase: Buf, grids: Buf, bias: Buf, n: usize, k: usize, renorm: bool, sig: Buf, g: usize,
+                 part: Buf, r: Buf, sel: Buf, w: Buf, obs: Buf, errs: Buf, luts: &Luts) -> Option<Sites> {
+        // K13F's bounds (k3q_kernels.cu: K3Q_K13F_NMAX, K3Q_K13F_KMAX); beyond them, the three-launch router.
+        if !self.fused_router.get() || n > 1024 || k > 32 || k == 0 {
+            self.grids_from_base(e_rows, gbase, n, grids);
+            return self.k13m(dots, grids, bias, n, k, renorm, sig, g, part, r, sel, w, obs, errs, luts);
+        }
+        let (mut d, mut er, mut gb, mut ni, mut b, mut ki, mut rn, mut sg) = (dots, e_rows, gbase, n as i32, bias, k as i32, renorm as i32, sig);
+        let (mut rb, mut sb, mut wb, mut ob, mut eb) = (r, sel, w, obs, errs);
+        ok(self.cu.launch(self.k13f, 1, THREADS, &mut [
+            arg(&mut d), arg(&mut er), arg(&mut gb), arg(&mut ni), arg(&mut b), arg(&mut ki), arg(&mut rn), arg(&mut sg), arg(&mut rb),
+            arg(&mut sb), arg(&mut wb), arg(&mut ob), arg(&mut eb),
+        ]));
+        None
     }
     fn k2m_rows(&self, dots: Buf, e_rows: Buf, gbase: Buf, grids: Buf, n: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
         if !self.fused_store.get() {
@@ -2187,8 +2222,10 @@ pub struct GpuOptions {
     pub off_dsa: bool,
     /// The chunked layer steps off (the KDA layer's, the MLA halves', the FFN halves').
     pub off_chunk: bool,
-    /// The one-launch AF1 stores off (K2F, K2FB): every store through K2M / K2MB's three launches.
+    /// The one-launch AF1 stores off (K2F, K2FB, K2FR): every store through K2M / K2MB's three launches.
     pub off_k2f: bool,
+    /// The one-launch router off (K13F): `grids_from_base` and K13M's three launches.
+    pub off_k13f: bool,
     /// The device memory the experts may hold, in MiB (none: no budget).
     pub expert_budget_mb: Option<usize>,
     /// The opt-in FP64 dense route on a card with FP64 and cuBLAS.
@@ -2199,7 +2236,7 @@ pub struct GpuOptions {
 
 impl GpuOptions {
     /// Turn off the kernel family `name` (`mid`, `kda`, `norm`, `shared`, `katt`, `layer`, `mla`, `dsa`,
-    /// `chunk`, `k2f`): `false` for a name it does not know.
+    /// `chunk`, `k2f`, `k13f`): `false` for a name it does not know.
     pub fn turn_off(&mut self, name: &str) -> bool {
         let f = match name {
             "mid" => &mut self.off_mid,
@@ -2212,6 +2249,7 @@ impl GpuOptions {
             "dsa" => &mut self.off_dsa,
             "chunk" => &mut self.off_chunk,
             "k2f" => &mut self.off_k2f,
+            "k13f" => &mut self.off_k13f,
             _ => return false,
         };
         *f = true;
@@ -2464,9 +2502,10 @@ impl<D: Device> GpuBackend<D> {
     /// The backend over `dev` with the caller's routing (the library reads no environment).
     pub fn build(dev: D, opts: GpuOptions) -> GpuBackend<D> {
         let GpuOptions { off_mid: nomid, off_kda: nokda, off_norm: nonorm, off_shared: noshared, off_katt: nokatt, off_layer, off_mla: nomla,
-                         off_dsa: nodsa, off_chunk: nochunk, off_k2f, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
+                         off_dsa: nodsa, off_chunk: nochunk, off_k2f, off_k13f, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
         let layer_step = !off_layer;
         dev.set_fused_store(!off_k2f);
+        dev.set_fused_router(!off_k13f);
         let expert_budget = expert_budget_mb.map(|mb| mb << 20);
         let ktimer = dev.ktimer();
         let fp64 = if dev.has_fp64() && fp64_asked {
@@ -5169,9 +5208,9 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             keep(self.dev.knm(x2, None, kanonic_machine::state::P_GRID, hid, w_post_b, w_post.e_rows[0], unit_b, gsc, gh, nsc, npart, npart2, x2n, ob(13), ob(21), "", "rms_out_hidden"));
             // 6. The router, and the latent with its MXFP8.
             self.dev.k1(gate_q, x2n, num_experts, hid, gd);
-            self.dev.grids_from_base(gate_e, og_scalar, num_experts, gg);
-            // K13M over blocks(num_experts) blocks; its clamp counts in the K14M block words (free until K14M).
-            keep(self.dev.k13m(gd, gg, bias_b, num_experts, top_k, renormalize, tables4[0], blocks(num_experts), apart, r, sel, wts, ob(22), ob(23), luts));
+            // K13F (K13M over blocks(num_experts) blocks off the fused router); its clamp counts in the K14M block words
+            // (free until K14M).
+            keep(self.dev.k13m_rows(gd, gate_e, og_scalar, gg, bias_b, num_experts, top_k, renormalize, tables4[0], blocks(num_experts), apart, r, sel, wts, ob(22), ob(23), luts));
             self.dev.k1(down_q, x2n, lat, hid, ld);
             keep(self.dev.k2m_rows(ld, down_e, og_scalar, lg, lat, blocks(lat), &parts, lv, &lobs));   // K2FR (K2M), blocks(lat) <= gh
             keep(self.dev.k16(lv, lobs.base, lat, gl as u32, lat_a, lat_se, k16o));
