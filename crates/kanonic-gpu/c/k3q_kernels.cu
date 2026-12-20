@@ -781,9 +781,11 @@ static __device__ void k3q_k3_body(const void *codes, int packed, const int16_t 
         for (int b = lane; b < nb; b += K3Q_WARP, k++) {
             long long s;
             if (dp) {
+                // A marked group (k3q_planes: every Â a multiple of 8) on two planes; the same for every lane of this step.
                 const uint32_t *pb = pl_s + b * K3Q_K3_PLANE_STRIDE;
-                s = k3q_mxfp4_block_sum_dp4a_w((const uint32_t *)((const uint8_t *)row + b * (K3Q_MXFP8_BLOCK / 2)), pb,
-                                               pb + pstride, pb + 2 * pstride);
+                const uint32_t *w4 = (const uint32_t *)((const uint8_t *)row + b * (K3Q_MXFP8_BLOCK / 2));
+                s = pb[2 * pstride] == K3Q_PLANES_DIV8 ? k3q_mxfp4_block_sum_dp4a8_w(w4, pb, pb + pstride)
+                                                       : k3q_mxfp4_block_sum_dp4a_w(w4, pb, pb + pstride, pb + 2 * pstride);
             } else {
                 const int32_t *ab = staged ? a_s + b * K3Q_K3_STAGE_STRIDE : ahat + b * K3Q_MXFP8_BLOCK;
                 s = packed ? k3q_mxfp4_block_sum_packed((const uint8_t *)row + b * (K3Q_MXFP8_BLOCK / 2), ab)
@@ -880,22 +882,43 @@ extern "C" __global__ void k3q_k3a_mxfp4(const int8_t *codes, const int16_t *w_s
 
 // An activation's three balanced byte planes (k3q_ahat_digits), `vecs` vectors of n each (n a multiple of
 // 32): vector v's plane p word q at planes[v·3·(n/4) + p·(n/4) + q], grid-strided.
+// The planes, a group at a time: a group is 32 MXFP8 blocks (256 words), the blocks one warp of K3PDA takes in one step
+// (lane = block mod 32), so a group's form is the same for the 32 lanes. A group whose every Â is a multiple of 8 with
+// |Â / 8| within two balanced bytes is MARKED: planes 0 and 1 hold Â / 8's digits, every third-plane word is
+// K3Q_PLANES_DIV8, and K3PDA sums it on two planes (k3q_mxfp4_block_sum_dp4a8_w). Any other group holds Â's three
+// planes, as before. The units (vector, group) are grid-strided, so any grid works.
+#define K3Q_PLANES_GROUP_WORDS 256
 extern "C" __global__ void k3q_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
-    int nw = n / 4;
-    for (int i = (int)(blockIdx.x * blockDim.x + threadIdx.x); i < vecs * nw; i += (int)(gridDim.x * blockDim.x)) {
-        int v = i / nw, q = i % nw;
-        uint32_t w0 = 0, w1 = 0, w2 = 0;
-        for (int k = 0; k < 4; k++) {
-            int32_t d0, d1, d2;
-            k3q_ahat_digits(ahat[(size_t)v * n + 4 * q + k], &d0, &d1, &d2);
-            w0 |= (uint32_t)(uint8_t)(int8_t)d0 << (8u * k);
-            w1 |= (uint32_t)(uint8_t)(int8_t)d1 << (8u * k);
-            w2 |= (uint32_t)(uint8_t)(int8_t)d2 << (8u * k);
-        }
+    __shared__ int bad_s;
+    int nw = n / 4, ng = (nw + K3Q_PLANES_GROUP_WORDS - 1) / K3Q_PLANES_GROUP_WORDS, t = threadIdx.x;
+    for (int u = (int)blockIdx.x; u < vecs * ng; u += (int)gridDim.x) {
+        int v = u / ng, q0 = (u % ng) * K3Q_PLANES_GROUP_WORDS;
+        int q1 = q0 + K3Q_PLANES_GROUP_WORDS < nw ? q0 + K3Q_PLANES_GROUP_WORDS : nw;
+        const int32_t *av = ahat + (size_t)v * n;
+        if (t == 0) bad_s = 0;
+        __syncthreads();
+        for (int q = q0 + t; q < q1; q += blockDim.x)
+            for (int k = 0; k < 4; k++) {
+                int32_t a = av[4 * q + k];
+                if (a % 8 != 0 || a / 8 < -32896 || a / 8 > 32639) atomicOr(&bad_s, 1);
+            }
+        __syncthreads();
+        int div8 = !bad_s;
         uint32_t *pv = planes + (size_t)v * 3 * nw;
-        pv[q] = w0;
-        pv[nw + q] = w1;
-        pv[2 * nw + q] = w2;
+        for (int q = q0 + t; q < q1; q += blockDim.x) {
+            uint32_t w0 = 0, w1 = 0, w2 = div8 ? K3Q_PLANES_DIV8 : 0u;
+            for (int k = 0; k < 4; k++) {
+                int32_t a = av[4 * q + k], d0, d1, d2;
+                k3q_ahat_digits(div8 ? a / 8 : a, &d0, &d1, &d2);
+                w0 |= (uint32_t)(uint8_t)(int8_t)d0 << (8u * k);
+                w1 |= (uint32_t)(uint8_t)(int8_t)d1 << (8u * k);
+                if (!div8) w2 |= (uint32_t)(uint8_t)(int8_t)d2 << (8u * k);
+            }
+            pv[q] = w0;
+            pv[nw + q] = w1;
+            pv[2 * nw + q] = w2;
+        }
+        __syncthreads();
     }
 }
 

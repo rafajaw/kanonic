@@ -716,6 +716,29 @@ fn write_af1b_vectors(path: &Path) -> Af1bHard {
     h
 }
 
+/// K3PDA's two-plane form (check_k3dp8.c): a group of 32 blocks whose every Â is a multiple of 8, marked by k3q_planes and
+/// summed on two planes, against the header's sequential row dot, emulated at two block sizes. The checker counts the
+/// marked groups from the planes, so a build that never marks cannot pass.
+#[test]
+#[ignore = "needs gcc and g++: the CPU check of K3PDA's two-plane form"]
+fn the_two_plane_expert_dot_matches_the_header() {
+    let out = root().join("out/gpu");
+    std::fs::create_dir_all(&out).expect("out/gpu");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("c");
+    let ok = |s: std::process::ExitStatus, what: &str| assert!(s.success(), "{what} failed");
+    let (eo, co, exe) = (out.join("emu_k3dp8.o"), out.join("check_k3dp8.o"), out.join("check_k3dp8"));
+    ok(Command::new("g++").args(["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&eo).arg(dir.join("emu_kernels.cpp")).status().expect("run g++"), "g++");
+    ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", "-o"]).arg(&co).arg(dir.join("check_k3dp8.c")).status().expect("run gcc"), "gcc");
+    ok(Command::new("g++").arg("-pthread").arg("-o").arg(&exe).arg(&co).arg(&eo).status().expect("link"), "the link");
+    for threads in ["32", "256"] {
+        let run = Command::new(&exe).env("K3Q_EMU_THREADS", threads).output().expect("run the two-plane check");
+        let text = String::from_utf8_lossy(&run.stdout);
+        println!("K3PDA's two-plane form, {threads} threads a block:\n{text}");
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(text.contains(" 0 fail") && run.status.success(), "K3PDA's two-plane form differs from the header");
+    }
+}
+
 #[test]
 #[ignore = "needs gcc and g++: the CPU check of the batched AF1 store K2B, sequential and emulated"]
 fn the_batched_af1_store_matches_the_machine() {

@@ -59,7 +59,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 44] = [
+pub const PINS: [(&str, &str, u64); 45] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -68,6 +68,7 @@ pub const PINS: [(&str, &str, u64); 44] = [
     ("exact", "K2FR", 1_748),
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
+    ("exact", "K3PDA8", 2_432),
     ("exact", "K3PDAM", 2_432),
     ("af1b", "K2B", 36),
     ("af1b", "K2MB", 144),
@@ -499,6 +500,23 @@ fn k3_record<D: Device>(r: &Run<D>, i: usize, v: &K3) -> Result<(u32, u64), Stri
         }
         r.compared(kernel, v.rows as u64);
     }
+    // K3PDA's two-plane form (a group of 32 blocks whose every Â is a multiple of 8): the record's Â, each clamped to
+    // ±32,639 and times 8, so every group qualifies; the record holds no dots for it, so K3PDA is held to K3A on the same
+    // rows (K3A just held to the record). A device that never marks a group (the host's) sums three planes and agrees.
+    let a8: Vec<i32> = v.ahat.iter().map(|&a| a.clamp(-32_639, 32_639) * 8).collect();
+    let ah8 = r.up(&a8);
+    let (d8, e8, dk, ek, s8, h8, sk, hk) = (r.zeros(8 * v.rows), r.zeros(4 * v.rows), r.zeros(8 * v.rows), r.zeros(4 * v.rows),
+                                            r.zeros(8), r.zeros(8), r.zeros(8), r.zeros(8));
+    let planes = r.zeros(3 * v.cols);
+    r.dev.planes(ah8, v.cols, 1, planes);
+    r.dev.k3pda(r.up(&packed), ws, planes, xs, v.rows, v.cols, d8, e8, s8, h8);
+    r.dev.k3a(r.up(&v.codes), ws, ah8, xs, v.rows, v.cols, dk, ek, sk, hk);
+    r.dev.sync();
+    r.same("K3PDA8", i, "dot (against K3A)", &r.get::<i64>(d8, v.rows), &r.get::<i64>(dk, v.rows))?;
+    r.same("K3PDA8", i, "accumulator grid (against K3A)", &r.get::<i32>(e8, v.rows), &r.get::<i32>(ek, v.rows))?;
+    r.same("K3PDA8", i, "alignment words (against K3A)", &[r.get::<u32>(s8, 1)[0] as i128, r.get::<u64>(h8, 1)[0] as i128],
+           &[r.get::<u32>(sk, 1)[0] as i128, r.get::<u64>(hk, 1)[0] as i128])?;
+    r.compared("K3PDA8", v.rows as u64);
     Ok(words.expect("two kernels ran"))
 }
 

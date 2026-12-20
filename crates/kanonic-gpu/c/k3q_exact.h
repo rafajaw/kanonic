@@ -437,6 +437,23 @@ K3Q_FN int32_t k3q_mxfp4_block_sum_dp4a_w(const uint32_t *w4, const uint32_t *p0
     return s0 + s1 * 256 + s2 * 65536;
 }
 
+/* The same sum for a block of a group k3q_planes MARKED (its third plane's words 0x80808080, a byte no digit takes:
+ * |Â| <= 229,376 keeps the third digit in [-4, 4]): planes 0 and 1 then hold the balanced digits of Â / 8, exact
+ * because every Â of the group is a multiple of 8 and |Â / 8| fits two balanced bytes. Σ code · Â = 8 · (s0 + 256·s1)
+ * on 16 DP4A instead of 24. */
+K3Q_FN int32_t k3q_mxfp4_block_sum_dp4a8_w(const uint32_t *w4, const uint32_t *p0, const uint32_t *p1) {
+    int32_t s0 = 0, s1 = 0;
+    for (int q = 0; q < 8; q++) {
+        uint32_t c = k3q_codes4((w4[q >> 1] >> (16u * (q & 1))) & 0xFFFFu);
+        s0 = k3q_dp4a(c, p0[q], s0);
+        s1 = k3q_dp4a(c, p1[q], s1);
+    }
+    return 8 * (s0 + s1 * 256);
+}
+
+/* The marker k3q_planes writes in every third-plane word of a group divided by 8. */
+#define K3Q_PLANES_DIV8 0x80808080u
+
 /* The accumulator's grid of a row whose largest nonzero block grid is e_top. */
 K3Q_FN int32_t k3q_mxfp4_acc_grid(int32_t e_top) { return e_top - K3Q_MXFP4_DMAX; }
 

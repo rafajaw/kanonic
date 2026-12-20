@@ -232,6 +232,11 @@ extern "C" int64_t emu_mxfp4_row_align(const int8_t *codes, const int16_t *w_se,
     return out;
 }
 
+// k3q_planes alone (check_k3dp8.c reads the groups' marks).
+extern "C" void emu_planes(const int32_t *ahat, int n, int vecs, uint32_t *planes) {
+    emu_launch(2, [&] { k3q_planes(ahat, n, vecs, planes); });
+}
+
 // One packed row through k3q_planes then K3PDA, the alignment words folded into *spread / *hits.
 extern "C" int64_t emu_mxfp4_row_dp4a(const uint8_t *bytes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se,
                                       int cols, int32_t *e_acc, uint32_t *spread, uint64_t *hits) {

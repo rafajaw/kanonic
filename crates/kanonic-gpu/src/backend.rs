@@ -1091,7 +1091,8 @@ impl Device for CudaDevice {
     }
     fn planes(&self, ahat: Buf, n: usize, vecs: usize, out: Buf) {
         let (mut a, mut ni, mut vi, mut o) = (ahat, n as i32, vecs as i32, out);
-        let grid = (vecs * n / 4).div_ceil(THREADS as usize).clamp(1, 1024) as u32;
+        // A block a (vector, group of 256 words): k3q_planes decides each group's form in one block.
+        let grid = (vecs * (n / 4).div_ceil(256)).clamp(1, 1024) as u32;
         ok(self.cu.launch(self.kpl, grid, THREADS, &mut [arg(&mut a), arg(&mut ni), arg(&mut vi), arg(&mut o)]));
     }
     fn k3pda(&self, codes: Buf, w_se: Buf, planes: Buf, x_se: Buf, rows: usize, cols: usize, dots: Buf, e_acc: Buf, spread: Buf,
@@ -1765,7 +1766,8 @@ impl Device for HostDevice {
         self.write(scores, bytes_of(&s));
         self.write(err, bytes_of(&[bad]));
     }
-    /// The balanced digits of every mantissa (the kernel's rule, `k3q_ahat_digits`), in k3q_planes' layout.
+    /// The balanced digits of every mantissa (the kernel's rule, `k3q_ahat_digits`), in k3q_planes' layout; the host
+    /// device never marks a group (K3PDA's two-plane form of a group divided by 8 is the card's alone).
     fn planes(&self, ahat: Buf, n: usize, vecs: usize, out: Buf) {
         let a: Vec<i32> = vec_of(&self.read(ahat, 4 * n * vecs));
         let nw = n / 4;
