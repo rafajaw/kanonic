@@ -722,6 +722,76 @@ extern "C" __global__ void k3q_k6_kda_heads(int32_t *st, int dk, int dv, const u
     }
 }
 
+// K6P: K6 with SEVERAL threads a state column. Block h is head h;
+// with P = blockDim / dv (at least 1), the (column, part) pair c = p·dv + j takes column j's rows i ≡ p (mod P), and a
+// thread takes the pairs t, t + blockDim, … (so a block of fewer threads than columns loops over them, as K6 does). The
+// header's column step (k3q_kda_head_column) in its two phases: the decay and the partial Σ s·k of the pair's rows;
+// sk_j as the exact i64 sum of the column's P parts (the header's bound: |Σ| < 2^53, so any order is the machine's
+// ascending one); δ_j; the update and the partial Σ s·q; o_j as the exact sum of its parts. The decay and the update stay
+// per element, so every state value, o, the amax and the saturations are K6's. Shared memory for blockDim <=
+// K3Q_K6P_THREADS and dv <= K3Q_K6P_THREADS.
+#define K3Q_K6P_THREADS 512
+extern "C" __global__ void k3q_k6p_kda_heads(int32_t *st, int dk, int dv, const uint16_t *alpha, const uint16_t *beta,
+                                             const int16_t *k, const int16_t *q, const int32_t *v, unsigned sk_rshr,
+                                             unsigned v_align, long long *o, long long *amax_out,
+                                             unsigned long long *sat_out) {
+    __shared__ long long part[K3Q_K6P_THREADS];
+    __shared__ long long delta_s[K3Q_K6P_THREADS];
+    __shared__ unsigned long long lo_s[K3Q_K6P_THREADS], hi_s[K3Q_K6P_THREADS], u_s[K3Q_K6P_THREADS];
+    int h = blockIdx.x, t = threadIdx.x, bd = (int)blockDim.x;
+    int P = bd >= dv ? bd / dv : 1, pairs = dv * P;
+    int32_t *sh = st + (size_t)h * (size_t)dk * (size_t)dv;
+    const uint16_t *al = alpha + (size_t)h * dk;
+    const int16_t *kh = k + (size_t)h * dk, *qh = q + (size_t)h * dk;
+    const int32_t *vh = v + (size_t)h * dv;
+    uint64_t sat = 0;
+    int64_t amax = 0;
+    for (int c = t; c < pairs; c += bd) {
+        int j = c % dv, p = c / dv;
+        int64_t sk = 0;
+        for (int i = p; i < dk; i += P) {
+            int32_t s = (int32_t)k3q_rshr64((int64_t)sh[i * dv + j] * (int64_t)al[i], 16); /* the decay */
+            sh[i * dv + j] = s;
+            sk += (int64_t)s * (int64_t)kh[i];
+        }
+        part[c] = sk;
+    }
+    __syncthreads();
+    for (int j = t; j < dv; j += bd) {
+        int64_t sk = 0;
+        for (int r = 0; r < P; r++) sk += part[r * dv + j];
+        sk = k3q_rshr64(sk, sk_rshr);
+        delta_s[j] = k3q_rshr64((int64_t)beta[h] * ((int64_t)vh[j] * ((int64_t)1 << v_align) - sk), 15);
+    }
+    __syncthreads();
+    for (int c = t; c < pairs; c += bd) {
+        int j = c % dv, p = c / dv;
+        int64_t delta = delta_s[j], acc = 0;
+        for (int i = p; i < dk; i += P) {
+            int64_t upd = (int64_t)sh[i * dv + j] + k3q_rshr64((int64_t)kh[i] * delta, 16);
+            int32_t cl = k3q_sat32(upd);
+            if ((int64_t)cl != upd) sat += 1;
+            sh[i * dv + j] = cl;
+            int64_t m = cl < 0 ? -(int64_t)cl : (int64_t)cl;
+            if (m > amax) amax = m;
+            acc += (int64_t)cl * (int64_t)qh[i];
+        }
+        part[c] = acc;
+    }
+    __syncthreads();
+    for (int j = t; j < dv; j += bd) {
+        int64_t acc = 0;
+        for (int r = 0; r < P; r++) acc += part[r * dv + j];
+        o[(size_t)h * dv + j] = k3q_rshr64(acc, 7);
+    }
+    k3q_i128 am = k3q_block_umax128(lo_s, hi_s, k3q_from_i64(amax));
+    unsigned long long s = k3q_block_sum64(u_s, sat);
+    if (t == 0) {
+        amax_out[h] = (long long)am.lo;
+        sat_out[h] = s;
+    }
+}
+
 // K3 and K3P: an MXFP4 matrix (cols a multiple of 32, at most 32·K3Q_MAX_BLOCKS) a WARP per row,
 // blockDim.x / 32 rows a block; its codes doubled (K3, one int8 a value) or packed as the checkpoint ships them (K3P,
 // two a byte). One body, `packed` choosing the block sum. Each lane takes the row's blocks lane, lane + 32, …, so a

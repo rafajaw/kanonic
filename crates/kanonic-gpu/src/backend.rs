@@ -338,6 +338,10 @@ pub trait Device {
     /// Route through K13F (ONE launch, the ranking in two stages) when `on`, through `grids_from_base` and K13M's three
     /// launches otherwise (`--gpu-off k13f`). A device that computes on the host (this default) has one router.
     fn set_fused_router(&self, _on: bool) {}
+    /// Run the KDA recurrence as K6P (several threads a state column) when `on`, as K6 (a thread a column) otherwise
+    /// (`--gpu-off k6p`): the card's A/B. Both give the machine's bytes; the qualification checks both at open. A device
+    /// that computes on the host (this default) has one recurrence.
+    fn set_k6p(&self, _on: bool) {}
     /// K5: `experts` MoE middles, expert k's batch-1 rows at `gd`/`gg` and `ud`/`ug` + k·n, its MXFP8
     /// activation written to `ahat` + k·n and `se` + k·n/32. A device that computes on the host returns the Sites the
     /// conversions recorded; a GPU launches without waiting, returns `None`, and leaves `k3q_mid_stats` per expert in
@@ -1143,6 +1147,9 @@ pub struct CudaDevice {
     /// its bounds (n <= 1,024 experts, k <= 32).
     k13f: *mut c_void,
     fused_router: Cell<bool>,
+    /// K6P: the KDA recurrence with several threads a state column, and whether it runs instead of K6.
+    k6p: *mut c_void,
+    k6p_on: Cell<bool>,
     k3a: *mut c_void,
     kpl: *mut c_void,
     k3pda: *mut c_void,
@@ -1233,6 +1240,7 @@ impl CudaDevice {
         let k2mb = [cu.function(m, "k3q_k2mb_grid")?, cu.function(m, "k3q_k2mb_amax")?, cu.function(m, "k3q_k2mb_encode")?];
         let (k2f, k2fb, k2fr) = (cu.function(m, "k3q_k2f")?, cu.function(m, "k3q_k2fb")?, cu.function(m, "k3q_k2fr")?);
         let k13f = cu.function(m, "k3q_k13f")?;
+        let k6p = cu.function(m, "k3q_k6p_kda_heads")?;
         let knm = [cu.function(m, "k3q_knm_sumsq")?, cu.function(m, "k3q_knm_elems")?, cu.function(m, "k3q_knm_final")?];
         let k11m = [cu.function(m, "k3q_k11m_parts")?, cu.function(m, "k3q_k11m_score")?, cu.function(m, "k3q_k11m_out")?];
         let k14m = [cu.function(m, "k3q_aggm_nz")?, cu.function(m, "k3q_aggm_acc")?, cu.function(m, "k3q_aggm_store")?];
@@ -1248,7 +1256,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1433,9 +1441,11 @@ impl Device for CudaDevice {
           amax: Buf, sat: Buf) {
         let (mut st, mut a, mut b, mut kk, mut qq, mut vv, mut o, mut am, mut sa) = (st, alpha, beta, k, q, v, o, amax, sat);
         let (mut dki, mut dvi, mut skr, mut va) = (dk as i32, dv as i32, SK_RSHR, V_TO_SK_ALIGN);
-        // A block a head; dv threads at most (a thread a state column), rounded up to a power of two for the reductions.
-        let block = (dv.next_power_of_two() as u32).min(THREADS);
-        ok(self.cu.launch(self.k6, heads as u32, block, &mut [
+        // A block a head. K6P (the default, its shared memory for dv <= 512): 512 threads, several a state column (4 at
+        // dv = 128). K6: dv threads at most
+        // (a thread a state column), rounded up to a power of two for the reductions.
+        let (f, block) = if self.k6p_on.get() && dv <= 512 { (self.k6p, 512u32) } else { (self.k6, (dv.next_power_of_two() as u32).min(THREADS)) };
+        ok(self.cu.launch(f, heads as u32, block, &mut [
             arg(&mut st), arg(&mut dki), arg(&mut dvi), arg(&mut a), arg(&mut b), arg(&mut kk), arg(&mut qq), arg(&mut vv),
             arg(&mut skr), arg(&mut va), arg(&mut o), arg(&mut am), arg(&mut sa),
         ]));
@@ -1729,6 +1739,9 @@ impl Device for CudaDevice {
     }
     fn set_fused_store(&self, on: bool) {
         self.fused_store.set(on);
+    }
+    fn set_k6p(&self, on: bool) {
+        self.k6p_on.set(on);
     }
     fn set_fused_router(&self, on: bool) {
         self.fused_router.set(on);
@@ -2538,6 +2551,8 @@ pub struct GpuOptions {
     pub off_k2f: bool,
     /// The one-launch router off (K13F): `grids_from_base` and K13M's three launches.
     pub off_k13f: bool,
+    /// The KDA recurrence's several-threads-a-column form off (K6P): K6, a thread a state column.
+    pub off_k6p: bool,
     /// The device memory the experts may hold, in MiB (none: no budget).
     pub expert_budget_mb: Option<usize>,
     /// The opt-in FP64 dense route on a card with FP64 and cuBLAS.
@@ -2548,7 +2563,7 @@ pub struct GpuOptions {
 
 impl GpuOptions {
     /// Turn off the kernel family `name` (`mid`, `kda`, `norm`, `shared`, `katt`, `layer`, `mla`, `dsa`,
-    /// `chunk`, `k2f`, `k13f`): `false` for a name it does not know.
+    /// `chunk`, `k2f`, `k13f`, `k6p`): `false` for a name it does not know.
     pub fn turn_off(&mut self, name: &str) -> bool {
         let f = match name {
             "mid" => &mut self.off_mid,
@@ -2562,6 +2577,7 @@ impl GpuOptions {
             "chunk" => &mut self.off_chunk,
             "k2f" => &mut self.off_k2f,
             "k13f" => &mut self.off_k13f,
+            "k6p" => &mut self.off_k6p,
             _ => return false,
         };
         *f = true;
@@ -2838,10 +2854,11 @@ impl<D: Device> GpuBackend<D> {
     /// The backend over `dev` with the caller's routing (the library reads no environment).
     pub fn build(dev: D, opts: GpuOptions) -> GpuBackend<D> {
         let GpuOptions { off_mid: nomid, off_kda: nokda, off_norm: nonorm, off_shared: noshared, off_katt: nokatt, off_layer, off_mla: nomla,
-                         off_dsa: nodsa, off_chunk: nochunk, off_k2f, off_k13f, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
+                         off_dsa: nodsa, off_chunk: nochunk, off_k2f, off_k13f, off_k6p, expert_budget_mb, fp64: fp64_asked, say_lifetime } = opts;
         let layer_step = !off_layer;
         dev.set_fused_store(!off_k2f);
         dev.set_fused_router(!off_k13f);
+        dev.set_k6p(!off_k6p);
         let expert_budget = expert_budget_mb.map(|mb| mb << 20);
         let ktimer = dev.ktimer();
         let fp64 = if dev.has_fp64() && fp64_asked {

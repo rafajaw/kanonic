@@ -196,7 +196,7 @@ pub(crate) fn gpu_options(a: &BTreeMap<String, String>, tool: &str) -> kanonic_g
     if let Some(list) = a.get("gpu-off") {
         for name in list.split(',') {
             if !o.turn_off(name.trim()) {
-                eprintln!("{tool}: --gpu-off: `{name}` is not a kernel family (mid, kda, norm, shared, katt, layer, mla, dsa, chunk, k2f, k13f)");
+                eprintln!("{tool}: --gpu-off: `{name}` is not a kernel family (mid, kda, norm, shared, katt, layer, mla, dsa, chunk, k2f, k13f, k6p)");
                 std::process::exit(2);
             }
         }

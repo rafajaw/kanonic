@@ -61,7 +61,7 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 49] = [
+pub const PINS: [(&str, &str, u64); 51] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
@@ -88,6 +88,8 @@ pub const PINS: [(&str, &str, u64); 49] = [
     ("dense", "KGRB", 66),
     ("dense", "K5M", 132),
     ("kprep", "K9", 7),
+    ("kprep", "K6", 9),
+    ("kprep", "K6P", 9),
     ("mix", "K11", 9),
     ("mix", "K11M", 36),
     ("mix", "K11MB", 72),
@@ -1939,7 +1941,57 @@ fn run_kprep<D: Device>(r: &Run<D>, bytes: &[u8]) -> Result<(), String> {
             t => return Err(format!("{}: unknown record tag {t} at byte {}", r.set, f.at - 1)),
         }
     }
-    f.end().map_err(bad)
+    f.end().map_err(bad)?;
+    k6_records(r)
+}
+
+/// K6 and K6P (the KDA recurrence: a thread a state column, and several): records
+/// drawn here at (dk, dv) = (128, 128) (K3.1's), (32, 32) and (16, 48) (a width that does not fill K6P's block), each
+/// launched as TWO heads (the record in both, so the per-head offsets are exercised), with a state near the i32 rails
+/// (the update saturates), α at 0 and at its top, every value held to the machine's `ops::kda_head_step`: the state after
+/// the step, o, the amax and the saturations. K6P is left on (the default).
+fn k6_records<D: Device>(r: &Run<D>) -> Result<(), String> {
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |lo: i64, hi: i64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        lo + (x % ((hi - lo + 1) as u64)) as i64
+    };
+    let mut rec = 0usize;
+    for (dk, dv) in [(128usize, 128usize), (32, 32), (16, 48)] {
+        for case in 0..3 {
+            rec += 1;
+            let n = dk * dv;
+            let st: Vec<i32> = (0..n).map(|_| if case == 2 { next(i32::MAX as i64 - 4096, i32::MAX as i64) as i32 } else { next(-(1 << 30), 1 << 30) as i32 }).collect();
+            let alpha: Vec<u16> = (0..dk).map(|i| if i == 0 { 0 } else if i == dk - 1 { u16::MAX } else { next(0, 65535) as u16 }).collect();
+            let beta = next(0, 65535) as u16;
+            let k: Vec<i16> = (0..dk).map(|_| next(-32768, 32767) as i16).collect();
+            let q: Vec<i16> = (0..dk).map(|_| next(-32768, 32767) as i16).collect();
+            let v: Vec<i32> = (0..dv).map(|_| next(-32768, 32767) as i32).collect();
+            let mut want_st = st.clone();
+            let mut want_sat = 0u64;
+            let (want_o, want_amax) = kanonic_machine::ops::kda_head_step(&mut want_st, dk, dv, &alpha, beta, &k, &q, &v, &mut |_| {}, &mut |_| {}, &mut want_sat);
+            let two = |a: &[i32]| [a, a].concat();
+            for (k6p, kernel) in [(false, "K6"), (true, "K6P")] {
+                r.dev.set_k6p(k6p);
+                let (bst, ba, bb) = (r.up(&two(&st)), r.up(&[alpha.clone(), alpha.clone()].concat()), r.up(&[beta, beta]));
+                let (bk, bq, bv) = (r.up(&[k.clone(), k.clone()].concat()), r.up(&[q.clone(), q.clone()].concat()), r.up(&two(&v)));
+                let (bo, bam, bsa) = (r.zeros(8 * 2 * dv), r.zeros(16), r.zeros(16));
+                r.dev.k6(bst, dk, dv, 2, ba, bb, bk, bq, bv, bo, bam, bsa);
+                r.dev.sync();
+                let at = |e: String| format!("{e} ({dk} x {dv})");
+                r.same(kernel, rec, "state after the step", &r.get::<i32>(bst, 2 * n), &two(&want_st)).map_err(at)?;
+                r.same(kernel, rec, "o", &r.get::<i64>(bo, 2 * dv), &[want_o.clone(), want_o.clone()].concat()).map_err(at)?;
+                r.same(kernel, rec, "state amax a head", &r.get::<i64>(bam, 2), &[want_amax, want_amax]).map_err(at)?;
+                r.same(kernel, rec, "saturations a head", &r.get::<u64>(bsa, 2), &[want_sat, want_sat]).map_err(at)?;
+                r.compared(kernel, 1);
+            }
+            r.release();
+        }
+    }
+    r.dev.set_k6p(true);
+    Ok(())
 }
 
 /// The sets this build runs, in the manifest's order. A set of the manifest with no runner is a refusal, never a skip.

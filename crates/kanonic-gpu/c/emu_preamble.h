@@ -63,7 +63,7 @@ static unsigned emu_threads() {
 template <class F> static void emu_launch_n(unsigned grid, unsigned block, F body) {
     blockDim.x = block;
     gridDim.x = grid;
-    static std::barrier<> *bars[K3Q_THREADS + 1];   // one per block size, made once, never freed
+    static std::barrier<> *bars[K3Q_K6P_THREADS + 1];   // one per block size (up to K6P's), made once, never freed
     if (!bars[block]) bars[block] = new std::barrier<>((std::ptrdiff_t)block);
     std::barrier<> &bar = *bars[block];
     k3q_emu_bar = &bar;

@@ -596,6 +596,16 @@ fn the_kda_head_step_matches_the_machine() {
         println!("emulated K6, {threads} threads a block:\n{text}");
         assert!(text.contains("KDA_FAILS: 0") && run.status.success(), "the emulated K6 differs from the machine");
     }
+    // K6P (several threads a state column) on the same records: at 32 threads a block it loops over the
+    // columns (P = 1), at 256 and 512 (the card's block) each column has 2 or 4 threads at dv = 128, 10 or 5 at dv = 48
+    // (whose pairs do not fill the block), 8 or 16 at dv = 32.
+    for threads in ["32", "256", "512"] {
+        let k6p = if threads == "512" { "512" } else { "1" };
+        let run = Command::new(&emu).arg(&vectors).env("K3Q_EMU_THREADS", threads).env("K3Q_EMU_K6P", k6p).output().expect("run the emulated K6P");
+        let text = String::from_utf8_lossy(&run.stdout);
+        println!("emulated K6P, {threads} threads a block:\n{text}");
+        assert!(text.contains("KDA_FAILS: 0") && run.status.success(), "the emulated K6P differs from the machine");
+    }
     for (what, n) in [("zero states", h.zero_states), ("nonzero states", h.nonzero_states), ("saturations", h.saturations)] {
         assert!(n > 0, "KDA recurrence: no {what} in the R vectors");
     }

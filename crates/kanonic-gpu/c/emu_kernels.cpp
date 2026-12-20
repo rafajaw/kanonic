@@ -399,10 +399,24 @@ extern "C" int64_t emu_kda_head_step(int32_t *st, int dk, int dv, const uint16_t
         for (int i = 0; i < dk; i++) { a2[s * dk + i] = alpha[i]; k2[s * dk + i] = k[i]; q2[s * dk + i] = q[i]; }
         for (int j = 0; j < dv; j++) v2[s * dv + j] = v[j];
     }
-    emu_launch(2, [&] {
-        k3q_k6_kda_heads(st2.data(), dk, dv, a2.data(), b2.data(), k2.data(), q2.data(), v2.data(), sk_rshr, v_align,
-                         o2.data(), am.data(), sa.data());
-    });
+    // K3Q_EMU_K6P in the environment: K6P (several threads a column) instead of K6, on the same records; =1 at
+    // K3Q_EMU_THREADS, =512 at the card's block (K3Q_K6P_THREADS).
+    const char *p6 = std::getenv("K3Q_EMU_K6P");
+    if (p6 && std::atoi(p6) == K3Q_K6P_THREADS)
+        emu_launch_n(2, K3Q_K6P_THREADS, [&] {
+            k3q_k6p_kda_heads(st2.data(), dk, dv, a2.data(), b2.data(), k2.data(), q2.data(), v2.data(), sk_rshr, v_align,
+                              o2.data(), am.data(), sa.data());
+        });
+    else if (p6 && p6[0] == '1')
+        emu_launch(2, [&] {
+            k3q_k6p_kda_heads(st2.data(), dk, dv, a2.data(), b2.data(), k2.data(), q2.data(), v2.data(), sk_rshr, v_align,
+                              o2.data(), am.data(), sa.data());
+        });
+    else
+        emu_launch(2, [&] {
+            k3q_k6_kda_heads(st2.data(), dk, dv, a2.data(), b2.data(), k2.data(), q2.data(), v2.data(), sk_rshr, v_align,
+                             o2.data(), am.data(), sa.data());
+        });
     int differ = am[0] != am[1] || sa[0] != sa[1];
     for (size_t i = 0; i < n; i++) differ |= st2[i] != st2[n + i];
     for (int j = 0; j < dv; j++) differ |= o2[j] != o2[dv + j];
