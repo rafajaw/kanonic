@@ -59,12 +59,13 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 41] = [
+pub const PINS: [(&str, &str, u64); 43] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
     ("exact", "K2M", 1_748),
     ("exact", "K2F", 1_748),
+    ("exact", "K2FR", 1_748),
     ("exact", "K3A", 2_432),
     ("exact", "K3PDA", 2_432),
     ("exact", "K3PDAM", 2_432),
@@ -73,6 +74,7 @@ pub const PINS: [(&str, &str, u64); 41] = [
     ("af1b", "K2FB", 144),
     ("af1b", "K2M", 144),
     ("af1b", "K2F", 144),
+    ("af1b", "K2FR", 144),
     ("norm", "K8", 40),
     ("norm", "KNM", 160),
     ("dense", "K5D", 33),
@@ -375,7 +377,22 @@ fn k2m_vector<D: Device>(r: &Run<D>, i: usize, dots: &[i64], grids: &[i32], want
             r.compared(kernel, 1);
         }
     }
+    let (er, gb) = get_rows_form(r, grids);
+    for blocks in MULTI_G {
+        let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
+        let (out, obs, scratch) = (r.zeros(4 * n), af1_obs(r, 1), r.zeros(4 * n));
+        let sites = r.dev.k2m_rows(d, er, gb, scratch, n, blocks, &parts, out, &obs);
+        af1_outcome(r, "K2FR", i, sites, out, &obs, n, want, &[want_obs]).map_err(|e| format!("{e} (at {blocks} blocks)"))?;
+        r.compared("K2FR", 1);
+    }
     Ok(())
+}
+
+/// A store's grids in the rows form K2FR reads: each grid minus 37 as the row exponents, and 37 as the base, both on
+/// the device (the base any value: the grids are their sum).
+fn get_rows_form<D: Device>(r: &Run<D>, grids: &[i32]) -> (Buf, Buf) {
+    let er: Vec<i32> = grids.iter().map(|&g| g - 37).collect();
+    (r.up(&er), r.up(&[37i32]))
 }
 
 /// The exact set's K2 record: one vector stored as AF1. The record holds the values, the base and the saturations;
@@ -404,6 +421,26 @@ fn k2_record<D: Device>(r: &Run<D>, i: usize, v: &K2) -> Result<(), String> {
             r.same(kernel, i, "saturations", &[sat as i128], &[v.sat as i128]).map_err(at)?;
             r.compared(kernel, 1);
         }
+    }
+    // The rows form (K2FR on a card's fused stores): the same record, its grids as row exponents and a base.
+    let (er, gb) = get_rows_form(r, &v.grids);
+    for blocks in MULTI_G {
+        let parts = K2mParts { found: r.zeros(4 * blocks), gmin: r.zeros(4 * blocks), lo: r.zeros(8 * blocks), hi: r.zeros(8 * blocks) };
+        let (out, obs, scratch) = (r.zeros(4 * n), af1_obs(r, 1), r.zeros(4 * n));
+        let sites = r.dev.k2m_rows(d, er, gb, scratch, n, blocks, &parts, out, &obs);
+        r.dev.sync();
+        let at = |e: String| format!("{e} (at {blocks} blocks)");
+        r.same("K2FR", i, "value", &r.get::<i32>(out, n), &v.vals).map_err(at)?;
+        r.same("K2FR", i, "base", &r.get::<i32>(obs.base, 1), &[v.base]).map_err(at)?;
+        let sat = match sites {
+            Some(s) => s.af1_store_sat,
+            None => {
+                r.same("K2FR", i, "error flag", &r.get::<i32>(obs.errs, 1), &[0]).map_err(at)?;
+                r.get::<u64>(obs.sat, 1)[0]
+            }
+        };
+        r.same("K2FR", i, "saturations", &[sat as i128], &[v.sat as i128]).map_err(at)?;
+        r.compared("K2FR", 1);
     }
     Ok(())
 }

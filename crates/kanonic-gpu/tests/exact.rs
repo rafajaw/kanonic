@@ -761,8 +761,9 @@ fn the_batched_af1_store_matches_the_machine() {
     let (mo, memu) = (out.join("check_af1b_multi.o"), out.join("check_af1b_multi"));
     ok(Command::new("gcc").args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DK3Q_EMULATE_MULTI", "-c", "-o"]).arg(&mo).arg(&c).status().expect("run gcc"), "gcc");
     ok(Command::new("g++").arg("-pthread").arg("-o").arg(&memu).arg(&mo).arg(&eo).status().expect("link"), "the link");
-    // The same vectors through K2F, ONE launch (K3Q_EMU_K2F=1), and through K2M's three.
-    for (k2f, name) in [("0", "K2M"), ("1", "K2F")] {
+    // The same vectors through K2F, ONE launch (K3Q_EMU_K2F=1), through K2FR (its grids as row exponents and a base,
+    // K3Q_EMU_K2F=2), and through K2M's three.
+    for (k2f, name) in [("0", "K2M"), ("1", "K2F"), ("2", "K2FR")] {
         for threads in ["32", "256"] {
             let run = Command::new(&memu).arg(&vectors).env("K3Q_EMU_THREADS", threads).env("K3Q_EMU_K2F", k2f).output().expect("run the emulated store");
             let text = String::from_utf8_lossy(&run.stdout);

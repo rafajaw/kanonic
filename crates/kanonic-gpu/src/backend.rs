@@ -258,6 +258,14 @@ pub trait Device {
     /// computes on the host returns the Sites; a GPU returns `None`.
     #[allow(clippy::too_many_arguments)]
     fn k2m(&self, dots: Buf, grids: Buf, n: usize, g: usize, parts: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites>;
+    /// K2M with each row's grid `e_rows[r] + *gbase` (a product's row exponents and its input's base on the device).
+    /// `grids` is n i32 of scratch. This default writes the grids there (`grids_from_base`), then stores through
+    /// [`Device::k2m`]. A card on its fused stores runs K2FR instead: the grids computed inside the store, no launch before it.
+    #[allow(clippy::too_many_arguments)]
+    fn k2m_rows(&self, dots: Buf, e_rows: Buf, gbase: Buf, grids: Buf, n: usize, g: usize, parts: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
+        self.grids_from_base(e_rows, gbase, n, grids);
+        self.k2m(dots, grids, n, g, parts, out, obs)
+    }
     /// K2MB: K2M for `vecs` vectors of `n` at once, over vecs·`g` blocks (three launches): the values at
     /// `out` (+ k·n), vector k's observation at index k of `obs`, as K2B's (its `sat` and `errs` zeroed by the caller),
     /// the partials in `parts` (vecs·g entries each). A device that computes on the host returns the Sites; a GPU, `None`.
@@ -871,9 +879,11 @@ pub struct CudaDevice {
     kgr: *mut c_void,
     k2m: [*mut c_void; 3],
     k2mb: [*mut c_void; 3],
-    /// K2F and K2FB: K2M and K2MB in one launch each; taken while `fused_store` holds (the default).
+    /// K2F, K2FB and K2FR: K2M, K2MB and `grids_from_base` + K2M in one launch each; taken while `fused_store` holds
+    /// (the default).
     k2f: *mut c_void,
     k2fb: *mut c_void,
+    k2fr: *mut c_void,
     fused_store: Cell<bool>,
     k3a: *mut c_void,
     kpl: *mut c_void,
@@ -954,7 +964,7 @@ impl CudaDevice {
         let kgr = cu.function(m, "k3q_grids_from_base")?;
         let k2m = [cu.function(m, "k3q_k2m_grid")?, cu.function(m, "k3q_k2m_amax")?, cu.function(m, "k3q_k2m_encode")?];
         let k2mb = [cu.function(m, "k3q_k2mb_grid")?, cu.function(m, "k3q_k2mb_amax")?, cu.function(m, "k3q_k2mb_encode")?];
-        let (k2f, k2fb) = (cu.function(m, "k3q_k2f")?, cu.function(m, "k3q_k2fb")?);
+        let (k2f, k2fb, k2fr) = (cu.function(m, "k3q_k2f")?, cu.function(m, "k3q_k2fb")?, cu.function(m, "k3q_k2fr")?);
         let knm = [cu.function(m, "k3q_knm_sumsq")?, cu.function(m, "k3q_knm_elems")?, cu.function(m, "k3q_knm_final")?];
         let k11m = [cu.function(m, "k3q_k11m_parts")?, cu.function(m, "k3q_k11m_score")?, cu.function(m, "k3q_k11m_out")?];
         let k14m = [cu.function(m, "k3q_aggm_nz")?, cu.function(m, "k3q_aggm_acc")?, cu.function(m, "k3q_aggm_store")?];
@@ -970,7 +980,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, fused_store: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1403,6 +1413,19 @@ impl Device for CudaDevice {
     }
     fn set_fused_store(&self, on: bool) {
         self.fused_store.set(on);
+    }
+    fn k2m_rows(&self, dots: Buf, e_rows: Buf, gbase: Buf, grids: Buf, n: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
+        if !self.fused_store.get() {
+            self.grids_from_base(e_rows, gbase, n, grids);
+            return self.k2m(dots, grids, n, g, p, out, obs);
+        }
+        let (mut d, mut er, mut gb, mut ni, mut gi) = (dots, e_rows, gbase, n as i32, g as i32);
+        let (mut o, mut b, mut lo, mut hi, mut gm, mut s, mut ef) = (out, obs.base, obs.amax_lo, obs.amax_hi, obs.gmin, obs.sat, obs.errs);
+        ok(self.cu.launch(self.k2fr, g as u32, THREADS, &mut [
+            arg(&mut d), arg(&mut er), arg(&mut gb), arg(&mut ni), arg(&mut gi), arg(&mut o), arg(&mut b), arg(&mut lo), arg(&mut hi),
+            arg(&mut gm), arg(&mut s), arg(&mut ef),
+        ]));
+        None
     }
     fn k2m(&self, dots: Buf, grids: Buf, n: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
         let (mut d, mut gr, mut ni, mut gi) = (dots, grids, n as i32, g as i32);
@@ -2690,8 +2713,7 @@ impl<D: Device> GpuBackend<D> {
             self.dev.k6(st, dk, dv, heads, alpha, beta, kn, qn, v, o, at(10), at(11));
             let h_k8 = self.dev.k8(o, dv, heads, -24, onb, onw.e_rows[0], gate, on, gated, at(12), at(13), "rms_out_kda_head");
             self.dev.k1(res[7].0, gated, hid, d, od);
-            self.dev.grids_from_base(res[7].1, og_scalar, hid, og);
-            let h_out = self.dev.k2m(od, og, hid, go, &parts, at(15), &o_out);
+            let h_out = self.dev.k2m_rows(od, res[7].1, og_scalar, og, hid, go, &parts, at(15), &o_out);
             hs = (h_qkv, h_fa, h_g, h_k9, h_k8, h_out);
         }
         drop(s);
@@ -3999,9 +4021,8 @@ impl<D: Device> GpuBackend<D> {
             let h1 = self.dev.k2m(gd, at(1), i, gi, &parts, ga, &og);
             let h2 = self.dev.k2m(ud, at(2), i, gi, &parts, ua, &ou);
             let h3 = self.dev.mid_passes(ga, og.base, ua, ou.base, i, gi, luts, tables, &mid);
-            self.dev.grids_from_base(at(3), mid.abase, h, dgr);
             self.dev.k1(res[2], mid.aa, h, i, ddots);
-            let h4 = self.dev.k2m(ddots, dgr, h, gh, &parts, ov, &od);
+            let h4 = self.dev.k2m_rows(ddots, at(3), mid.abase, dgr, h, gh, &parts, ov, &od);
             hs = vec![h1, h2, h3, h4];
         }
         drop(s);
@@ -5152,8 +5173,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             // K13M over blocks(num_experts) blocks; its clamp counts in the K14M block words (free until K14M).
             keep(self.dev.k13m(gd, gg, bias_b, num_experts, top_k, renormalize, tables4[0], blocks(num_experts), apart, r, sel, wts, ob(22), ob(23), luts));
             self.dev.k1(down_q, x2n, lat, hid, ld);
-            self.dev.grids_from_base(down_e, og_scalar, lat, lg);
-            keep(self.dev.k2m(ld, lg, lat, blocks(lat), &parts, lv, &lobs));   // K2M, blocks(lat) <= gh
+            keep(self.dev.k2m_rows(ld, down_e, og_scalar, lg, lat, blocks(lat), &parts, lv, &lobs));   // K2FR (K2M), blocks(lat) <= gh
             keep(self.dev.k16(lv, lobs.base, lat, gl as u32, lat_a, lat_se, k16o));
             // The ONE mid-layer read: the selected experts' ids.
             self.dev.sync();
@@ -5181,8 +5201,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
                 None => (agg, agg_base),
             };
             self.dev.k1(up_q, upin, hid, lat, ud);
-            self.dev.grids_from_base(up_e, upbase, hid, ug);
-            keep(self.dev.k2m(ud, ug, hid, gh, &parts, comb, &upobs));
+            keep(self.dev.k2m_rows(ud, up_e, upbase, ug, hid, gh, &parts, comb, &upobs));
             // 8. The shared expert on the normed vector, its output beside the routed one; the combination; the residual.
             let sw: [&Int16Tensor; 3] = [&sh[0], &sh[1], &sh[2]];
             let sn: [&str; 3] = [&sh_names[0], &sh_names[1], &sh_names[2]];

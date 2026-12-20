@@ -414,6 +414,14 @@ extern "C" __global__ void k3q_k2f(const long long *dots, const int32_t *grids, 
     k3q_k2f_at(dots, grids, NULL, NULL, n, G, out, out_base, amax_lo, amax_hi, out_gmin, sat, err, (int)blockIdx.x);
 }
 
+// K2FR: K2F with each row's grid e_rows[r] + *gbase (a dot's row exponents and its input's base), so no
+// `grids_from_base` launch comes first. The caller zeroes sat and err.
+extern "C" __global__ void k3q_k2fr(const long long *dots, const int32_t *e_rows, const int32_t *gbase, int n, int G,
+                                    int32_t *out, int32_t *out_base, unsigned long long *amax_lo, unsigned long long *amax_hi,
+                                    int32_t *out_gmin, unsigned long long *sat, int *err) {
+    k3q_k2f_at(dots, NULL, e_rows, gbase, n, G, out, out_base, amax_lo, amax_hi, out_gmin, sat, err, (int)blockIdx.x);
+}
+
 // K2FB: K2F for `vecs` vectors of n rows at once, over vecs·G blocks (K2MB's layout: block bx serves vector bx / G, its
 // block bx % G; vector v's observation at index v). The caller zeroes sat and err.
 extern "C" __global__ void k3q_k2fb(const long long *dots, const int32_t *grids, int n, int G, int32_t *out,

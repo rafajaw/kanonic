@@ -93,10 +93,15 @@ extern "C" void emu_dense_middle(const int64_t *gd, const int32_t *gg, const int
 }
 
 // K3Q_EMU_K2F=1 in the environment: the multi-block stores below run as K2F / K2FB (ONE launch) instead of K2M / K2MB
-// (three), so tests/exact.rs checks both on the same vectors.
+// (three), so tests/exact.rs checks both on the same vectors. K3Q_EMU_K2F=2: the one-vector store runs as K2FR, its
+// grids given as row exponents (each grid minus 37) and a base of 37.
 static bool emu_k2f() {
     const char *s = std::getenv("K3Q_EMU_K2F");
-    return s && s[0] == '1';
+    return s && (s[0] == '1' || s[0] == '2');
+}
+static bool emu_k2fr() {
+    const char *s = std::getenv("K3Q_EMU_K2F");
+    return s && s[0] == '2';
 }
 
 // K2F: one vector's to_af1 over G blocks in ONE launch; sat and err zeroed here (check_k2f.c calls it beside K2M).
@@ -120,6 +125,16 @@ extern "C" void emu_to_af1_multi(const int64_t *dots, const int32_t *grids, int 
     *sat = 0;
     *err = 0;
     const long long *d = (const long long *)dots;
+    if (emu_k2fr()) {
+        std::vector<int32_t> er((size_t)n);
+        for (int i = 0; i < n; i++) er[(size_t)i] = grids[i] - 37;
+        const int32_t gb = 37;
+        emu_launch((unsigned)G, [&] {
+            k3q_k2fr(d, er.data(), &gb, n, G, out, base, (unsigned long long *)amax_lo, (unsigned long long *)amax_hi, gmin,
+                     (unsigned long long *)sat, err);
+        });
+        return;
+    }
     if (emu_k2f()) {
         emu_to_af1_fused(dots, grids, n, G, out, base, sat, amax_lo, amax_hi, gmin, err);
         return;
