@@ -9,12 +9,13 @@ use kanonic_machine::model::TraceAt;
 use kanonic_machine::sites::Sites;
 
 /// What a sharded run counted: the dense products and the routed expert batches split over the cards, the expert
-/// batches through K3PDAM (the named path), and each extra card's live bytes after the run.
+/// batches through K3PDAM (the named path), and each extra card's live bytes after the run (the home card's apart).
 struct Counts {
     products: u64,
     expert_batches: u64,
     k3pdam_calls: u64,
     held: Vec<usize>,
+    home_held: usize,
     w2_placed: u64,
     w2_second: u64,
 }
@@ -32,7 +33,9 @@ fn run_sharded_w2(cards: usize, n: usize, preload: bool, twice: Option<&[usize]>
     let mut dev = load_model_rooted();
     let extra: Vec<HostDevice> = (1..cards).map(|_| HostDevice::default()).collect();
     let mems: Vec<_> = extra.iter().map(|d| d.memory()).collect();
-    let mut backend = GpuBackend::new(HostDevice::default()).with_layer_step(true).with_shards(extra).expect("the cards' copies");
+    let home = HostDevice::default();
+    let home_mem = home.memory();
+    let mut backend = GpuBackend::new(home).with_layer_step(true).with_shards(extra).expect("the cards' copies");
     if let Some(t) = twice {
         backend = backend.with_w2_placed(t);
     }
@@ -69,6 +72,7 @@ fn run_sharded_w2(cards: usize, n: usize, preload: bool, twice: Option<&[usize]>
         expert_batches: stats.shard_expert_batches.get(),
         k3pdam_calls: stats.k3pdam_calls.get(),
         held: mems.iter().map(|m| m.live.get()).collect(),
+        home_held: home_mem.live.get(),
         w2_placed: stats.w2_placed_slots.get(),
         w2_second: stats.w2_second_slots.get(),
     }
@@ -97,6 +101,37 @@ fn the_w2_placed_over_cards_equals_the_cpu() {
             eprintln!("{cards} cards, {what}: {} slots placed, {} on a second placement", r.w2_placed, r.w2_second);
         }
     }
+}
+
+/// **w2 placed whole holds no w2 row slices.** Every card's live bytes after the run, summed (the home card's too), with
+/// w2 placed (no second placement) against w2 striped, preloaded or not. The w2 bytes are the same either way (each
+/// expert's whole on one card, or its rows over all of them), so the two runs differ only by the placement tables and
+/// scratch: far less than the fixture's w2 bytes (`w2`, from the model's tensors in the form the cards hold them),
+/// which a placed run that still sliced w2 would hold twice.
+#[test]
+fn the_w2_placed_holds_no_w2_row_slices() {
+    let model = load_model_rooted();
+    let mut w2 = 0usize;
+    for l in 0..model.cfg.num_hidden_layers {
+        for e in 0..model.cfg.num_experts {
+            if let Some(t) = model.weights.mxfp4(&format!("model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight")) {
+                w2 += t.packed().map_or(t.rows * t.cols, <[u8]>::len) + 2 * t.scale_exps.len();
+            }
+        }
+    }
+    assert!(w2 > 0, "the premise: the fixture has routed w2 tensors");
+    let mut fails = Vec::new();
+    for cards in [2usize, 3, 8] {
+        for preload in [false, true] {
+            let all = |r: &Counts| r.home_held + r.held.iter().sum::<usize>();
+            let (striped, placed) = (all(&run_sharded_w2(cards, 5, preload, None)), all(&run_sharded_w2(cards, 5, preload, Some(&[]))));
+            eprintln!("{cards} cards, preloaded {preload}: striped {striped} bytes, placed {placed} bytes, the w2 tensors {w2} bytes");
+            if placed >= striped + w2 / 4 {
+                fails.push(format!("{cards} cards, preloaded {preload}: placed {placed} bytes against striped {striped} (w2 {w2})"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "w2 held twice:\n{}", fails.join("\n"));
 }
 
 #[test]

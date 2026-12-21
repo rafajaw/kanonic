@@ -4972,7 +4972,7 @@ impl<D: Device> GpuBackend<D> {
     ///   2-D pattern home → card → home: a copy that does not bring the pattern back refuses the cards (`Err`).
     /// w2 placed WHOLE on the cards instead of striped by rows: expert e's on card e mod N, and on a second
     /// card (N / 2 further) for each expert `twice` names. A selected expert's w2 batch runs on one of its placements, the
-    /// less loaded so far in the token's slot order. Only with shards (`with_shards`); every row slice stays loaded.
+    /// less loaded so far in the token's slot order. Only with shards (`with_shards`); w2 is then never sliced.
     pub fn with_w2_placed(mut self, twice: &[usize]) -> GpuBackend<D> {
         self.w2_twice = Some(twice.iter().copied().collect());
         self
@@ -5058,16 +5058,23 @@ impl<D: Device> GpuBackend<D> {
     }
 
     /// A sharded backend's first MoE step at a layer: every routed expert tensor of the layer (fetched by name) sliced
-    /// to the cards, as `preload_experts` does before a timed run.
+    /// to the cards, as `preload_experts` does before a timed run. With w2 placed, w2 is placed whole instead.
     fn shard_preload_layer(&self, mpre: &str, num_experts: usize, fetch: &dyn Fn(&str) -> Rc<Mxfp4Tensor>) {
+        let placed = self.w2_twice.is_some();
         for e in 0..num_experts {
             for w in ["w1", "w3", "w2"] {
+                if w == "w2" && placed {
+                    continue;
+                }
                 let name = format!("{mpre}experts.{e}.{w}.weight");
                 if !self.shard_exp.borrow().contains_key(&(name.clone(), 0)) {
                     let t = fetch(&name);
                     self.preload_mxfp4(&name, &t);
                 }
             }
+        }
+        if placed {
+            self.place_w2_layer(mpre, num_experts, fetch);
         }
     }
 
@@ -5171,6 +5178,7 @@ impl<D: Device> GpuBackend<D> {
             }
         }
         let cards = self.shards.len() + 1;
+        let placed = self.w2_twice.is_some();
         let built = (|| {
             let res = self.shard_exp.borrow();
             let mut shape = [(0usize, 0usize); 3];
@@ -5178,19 +5186,30 @@ impl<D: Device> GpuBackend<D> {
             for e in 0..num_experts {
                 for (m, w) in ["w1", "w3", "w2"].iter().enumerate() {
                     for (c, wc) in words.iter_mut().enumerate() {
-                        let &(codes, scales, packed, rows, cols) = res.get(&(format!("{mpre}experts.{e}.{w}.weight"), c))?;
+                        // With w2 placed no card holds a w2 slice: its entries are zero (the w2 batch reads the
+                        // placements' own tables), its shape its primary placement's.
+                        let key = if m == 2 && placed {
+                            (format!("{mpre}experts.{e}.w2.weight#whole"), self.w2_homes(e, cards).0)
+                        } else {
+                            (format!("{mpre}experts.{e}.{w}.weight"), c)
+                        };
+                        let &(codes, scales, packed, rows, cols) = res.get(&key)?;
                         if e == 0 && c == 0 {
                             shape[m] = (rows, cols);
                         } else if shape[m] != (rows, cols) {
                             return None;
                         }
-                        wc.extend([codes, scales, u64::from(packed)]);
+                        if m == 2 && placed {
+                            wc.extend([0, 0, 0]);
+                        } else {
+                            wc.extend([codes, scales, u64::from(packed)]);
+                        }
                     }
                 }
             }
             let ((n, cols), (n3, c3), (n2, c2)) = (shape[0], shape[1], shape[2]);
             let ok = n3 == n && c3 == cols && c2 == n && n % 32 == 0 && Self::takes_shape(cols) && Self::takes_shape(n)
-                && (0..cards).all(|c| self.shard_cut(n, c).0 < self.shard_cut(n, c).1 && self.shard_cut(n2, c).0 < self.shard_cut(n2, c).1);
+                && (0..cards).all(|c| self.shard_cut(n, c).0 < self.shard_cut(n, c).1 && (placed || self.shard_cut(n2, c).0 < self.shard_cut(n2, c).1));
             ok.then_some((words, n, cols, n2))
         })();
         let t = built.map(|(words, n, cols, n2)| {
@@ -5970,8 +5989,9 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         if Self::takes(w) {
             if self.shards.is_empty() {
                 self.resident_mxfp4(name, w);
-            } else {
-                // Sharded: each card its rows of the tensor, nothing whole on the home card.
+            } else if self.w2_twice.is_none() || !name.ends_with(".w2.weight") {
+                // Sharded: each card its rows of the tensor, nothing whole on the home card. A placed w2 is placed whole
+                // at the layer's first MoE step (`shard_preload_layer`), never sliced.
                 for c in 0..=self.shards.len() {
                     let (r0, r1) = self.shard_cut(w.rows, c);
                     if r1 > r0 {

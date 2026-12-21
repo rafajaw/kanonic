@@ -247,7 +247,7 @@ pub fn main() {
                 (0, 0.0)
             };
             if preloaded > 0 {
-                eprintln!("preloaded {preloaded} expert tensors in {preload_s:.1} s");
+                eprintln!("submitted {preloaded} expert tensors for preload in {preload_s:.1} s");
             }
             // The warm-up: `--warmup 1` runs the first chunk's inputs (token 0's alone at `--chunk 1`) through this
             // layer ONCE on a scratch copy of the stream and a fresh state, its outputs discarded, so the timed tokens
