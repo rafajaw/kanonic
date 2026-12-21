@@ -180,11 +180,40 @@ pub(crate) fn draw_u64(sigma: &[u8; 32], t: u64) -> Result<u64, DrawPastCounter>
 }
 
 /// The total order §7 pins: `ê` descending, index ascending. Returns the
-/// vocabulary indices in that order.
+/// vocabulary indices in that order: a counting sort on the 16-bit `ê` (each value's first slot from the counts of the
+/// larger values; the indices placed in ascending order, so ascending inside a value), not a comparison sort.
 pub fn sorted_order(ehat: &[u16]) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..ehat.len()).collect();
-    idx.sort_by(|&a, &b| ehat[b].cmp(&ehat[a]).then(a.cmp(&b)));
-    idx
+    let mut next = vec![0usize; 1 << 16];
+    for &e in ehat {
+        next[e as usize] += 1;
+    }
+    let mut at = 0usize;
+    for v in (0..1usize << 16).rev() {
+        let c = next[v];
+        next[v] = at;
+        at += c;
+    }
+    let mut order = vec![0usize; ehat.len()];
+    for (i, &e) in ehat.iter().enumerate() {
+        order[next[e as usize]] = i;
+        next[e as usize] += 1;
+    }
+    order
+}
+
+/// The first two entries of the order `sample`'s greedy arm pins on the raw logits (value descending, index
+/// ascending): the argmax and the runner-up, in one scan. Needs two entries.
+fn top_two(logits: &[i64]) -> (usize, usize) {
+    let (mut a, mut b) = if logits[1] > logits[0] { (1, 0) } else { (0, 1) };
+    for (i, &l) in logits.iter().enumerate().skip(2) {
+        if l > logits[a] {
+            b = a;
+            a = i;
+        } else if l > logits[b] {
+            b = i;
+        }
+    }
+    (a, b)
 }
 
 /// The minimal prefix of `order` whose `ê` sum reaches `theta`:
@@ -254,18 +283,16 @@ pub fn sample(
 ) -> Result<Draw, DrawPastCounter> {
     assert!(logits.len() >= 2, "a vocabulary of one has no runner-up");
     params.validate().expect("sampler parameters were not validated by the caller");
-    let argmax = crate::model::argmax(logits);
     if params.is_greedy() {
         // Greedy (τ = 0) = argmax with lower-index tie-break. The runner-up
-        // is the next entry of the same order on the raw logits.
-        let mut idx: Vec<usize> = (0..logits.len()).collect();
-        idx.sort_by(|&a, &b| logits[b].cmp(&logits[a]).then(a.cmp(&b)));
-        debug_assert_eq!(idx[0], argmax);
+        // is the next entry of the same order on the raw logits: both from one scan.
+        let (argmax, runner_up) = top_two(logits);
+        debug_assert_eq!(argmax, crate::model::argmax(logits));
         return Ok(Draw {
             token: argmax,
             greedy: true,
             argmax,
-            runner_up: idx[1],
+            runner_up,
             kept: 0,
             d: 0,
             d_kept: 0,
@@ -274,6 +301,7 @@ pub fn sample(
             r: 0,
         });
     }
+    let argmax = crate::model::argmax(logits);
     let u = draw_u64(sigma, t)?;
     let ehat = compute_sampled_numerators(logits, params, luts, sites);
     let s = draw_from_numerators(&ehat, params.top_p_q16, u);
@@ -373,6 +401,59 @@ mod tests {
     fn order_is_ehat_desc_then_index_asc() {
         let ehat = [5u16, 9, 9, 1, 9];
         assert_eq!(sorted_order(&ehat), vec![1, 2, 4, 0, 3]);
+    }
+
+    /// **The order and the greedy pair are §7's on every input**: [`sorted_order`] against a comparison sort by
+    /// (`ê` descending, index ascending), and [`top_two`] against the first two entries of the comparison sort on the
+    /// raw logits, over the shapes where an order goes wrong: every value equal, all zero, one nonzero, the maximum
+    /// everywhere, length 2, the two ends of the range, and random vectors with heavy ties.
+    #[test]
+    fn the_counting_order_and_the_greedy_scan_are_the_comparison_sort() {
+        let by_sort = |e: &[u16]| {
+            let mut idx: Vec<usize> = (0..e.len()).collect();
+            idx.sort_by(|&a, &b| e[b].cmp(&e[a]).then(a.cmp(&b)));
+            idx
+        };
+        let pair_by_sort = |l: &[i64]| {
+            let mut idx: Vec<usize> = (0..l.len()).collect();
+            idx.sort_by(|&a, &b| l[b].cmp(&l[a]).then(a.cmp(&b)));
+            (idx[0], idx[1])
+        };
+        let mut cases: Vec<Vec<u16>> = vec![
+            vec![7; 9],
+            vec![0; 9],
+            vec![0, 0, 0, 3, 0],
+            vec![65535; 6],
+            vec![0, 65535],
+            vec![65535, 0],
+            vec![1, 1],
+            vec![65535, 0, 65535, 1, 0, 1, 65534],
+        ];
+        let mut st = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for k in 0..1000 {
+            let n = 2 + (next() % 300) as usize;
+            // Few distinct values (heavy ties), or the whole range.
+            let span = if k % 2 == 0 { 1 + next() % 5 } else { 1 << 16 };
+            cases.push((0..n).map(|_| (next() % span) as u16).collect());
+        }
+        let mut fails = Vec::new();
+        for (c, e) in cases.iter().enumerate() {
+            if sorted_order(e) != by_sort(e) {
+                fails.push(format!("case {c}: the order of {e:?}"));
+            }
+            for l in [e.iter().map(|&x| x as i64).collect::<Vec<i64>>(), e.iter().map(|&x| -(x as i64)).collect(), e.iter().map(|&x| if x % 2 == 0 { i64::MIN } else { i64::MAX }).collect()] {
+                if top_two(&l) != pair_by_sort(&l) {
+                    fails.push(format!("case {c}: the greedy pair of {l:?}: {:?} vs {:?}", top_two(&l), pair_by_sort(&l)));
+                }
+            }
+        }
+        assert!(fails.is_empty(), "{} failure(s), the first: {}", fails.len(), fails.iter().take(3).cloned().collect::<Vec<_>>().join("\n"));
     }
 
     #[test]
