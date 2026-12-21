@@ -11,7 +11,7 @@ First supported model: Kimi K3.1 Pro.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![Rust 1.100.0](https://img.shields.io/badge/rust-1.100.0-orange?logo=rust)](rust-toolchain.toml)
-[![Tests: 446 passing](https://img.shields.io/badge/tests-446%20passing-brightgreen)](docs/results.md)
+[![Tests: 450 passing](https://img.shields.io/badge/tests-450%20passing-brightgreen)](docs/results.md)
 
 </div>
 
@@ -58,7 +58,7 @@ option ([a decision claim](#a-decision-claim)).
 | **Small proofs** | a third party re-checks a ruling in seconds, holding one piece of the model ([protocol](docs/protocol.md)) |
 | **CPU or GPUs** | the same posts on a CPU, on one GPU, or across several: the model split by layers (`--gpu-devices N`) or its products by rows (`--gpu-shard N`) ([cli](docs/cli.md)) |
 | **Proved in Lean** | the foundations, formally: 648 theorems over 65 modules, no `sorry`, no added axiom ([what is proved](#proved-not-just-tested)) |
-| **Tested** | 446 tests; conformance vectors from independent reference implementations, read by the Rust machine and by the Lean definitions alike |
+| **Tested** | 450 tests; conformance vectors from independent reference implementations, read by the Rust machine and by the Lean definitions alike |
 
 > [!NOTE]
 > **Integrators** (a chain, or any system that settles disputes): read

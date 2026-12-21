@@ -111,8 +111,8 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
   position 28.4 ms at `K = 1`, 8.2 ms at 4, 3.2 ms at 16, 1.9 ms at 64 and 1.6 ms at 256 (`cadence_cost_at_k31_shape`).
   An attention rule replays up to `K` passes from the trench's start.
 - **Decode speed: about 4.5 tokens a second** for one sequence, estimated from the per-layer times measured on an H100
-  ([results](results.md)), summed over the 93 layers, the head and the draw, with the whole model in the cards' memory
-  (`--gpu-devices N`).
+  with an earlier version of this code ([results](results.md)), summed over the 93 layers, the head and the draw, with
+  the whole model in the cards' memory (`--gpu-devices N`).
 
 ## Fidelity
 
