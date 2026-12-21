@@ -24,6 +24,7 @@ int64_t emu_dense_dot(const int16_t *q, const int32_t *x, int n);
 int32_t emu_to_af1(const int64_t *dots, const int32_t *grids, int n, int32_t *out, uint64_t *sat, int *err);
 int64_t emu_mxfp4_row(const int8_t *codes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se, int cols, int32_t *e_acc);
 void emu_k1c_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots);
+void emu_k1_rows(const int16_t *q, const int32_t *x, int rows, int cols, int64_t *dots);
 void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots);
 int64_t emu_mxfp4_row_dp4a(const uint8_t *bytes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se, int cols,
                            int32_t *e_acc, uint32_t *spread, uint64_t *hits);
@@ -124,6 +125,49 @@ static void tiling_check(void) {
 }
 #endif
 #ifdef K3Q_EMULATE
+/* K1 over many rows in ONE launch at the card's block (a warp a row, 8 rows a block): the per-record check above runs
+ * one row a launch, so the row index across warps and blocks, a last block with fewer rows, and the scalar path (a row or
+ * an activation not 16-byte aligned, a row shorter than 8) are only seen here. Synthetic rows with a plain-loop
+ * reference, the extremes of i16 and of the i32 bound included. */
+static long k1_rows_checked, k1_rows_failed;
+static void k1_rows_check(void) {
+    if (!want_kernel("K1")) return;
+    /* rows, cols, the activation shifted by this many i32 (16-byte alignment broken when odd) */
+    static const int shapes[][3] = {{19, 96, 0}, {19, 100, 0}, {19, 96, 1}, {9, 7, 0}, {8, 8, 0}, {1, 16384, 0}, {17, 264, 3}};
+    unsigned s = 777u;
+    for (unsigned k = 0; k < sizeof shapes / sizeof shapes[0]; k++) {
+        int R = shapes[k][0], C = shapes[k][1], sh = shapes[k][2];
+        int16_t *q = malloc(2 * (size_t)R * (size_t)C);
+        int32_t *xb = malloc(4 * ((size_t)C + 8)), *x = xb + sh;
+        int64_t *got = malloc(8 * (size_t)R);
+        for (int i = 0; i < R * C; i++) {
+            s = s * 1664525u + 1013904223u;
+            q[i] = (int16_t)(s >> 16);
+            if (i % 97 == 0) q[i] = (i / 97) % 2 ? 32767 : -32768;
+        }
+        for (int c = 0; c < C; c++) {
+            s = s * 1664525u + 1013904223u;
+            x[c] = (int32_t)(s % 8388351u) - 4194175;
+            if (c % 89 == 0) x[c] = (c / 89) % 2 ? 4194303 : -4194303;
+        }
+        for (int r = 0; r < R; r++) got[r] = 0x5A5A5A5A5A5A5A5A;
+        emu_k1_rows(q, x, R, C, got);
+        int bad = 0;
+        for (int r = 0; r < R; r++) {
+            long long v = 0;
+            for (int c = 0; c < C; c++) v += (long long)q[(size_t)r * C + c] * (long long)x[c];
+            if (got[r] != v) {
+                if (!bad) printf("  K1 rows %dx%d (shift %d): row %d got %lld want %lld\n", R, C, sh, r, (long long)got[r], v);
+                bad++;
+            }
+        }
+        k1_rows_checked++;
+        k1_rows_failed += bad != 0;
+        free(q);
+        free(xb);
+        free(got);
+    }
+}
 static long spread_rows, hit_rows; /* the alignment records */
 #endif
 static int shown;
@@ -364,6 +408,9 @@ int main(int argc, char **argv) {
     printf("K1C: %ld rows checked, %ld fail\n", checked[0], fails[0]);
     printf("K1D: %ld rows checked, %ld fail\n", checked[7], fails[7]);
 #ifdef K3Q_EMULATE
+    k1_rows_check();
+    if (k1_rows_checked) printf("K1 rows (multi-row launches): %ld cases, %ld fail\n", k1_rows_checked, k1_rows_failed);
+    fails[1] += k1_rows_failed;
     tiling_check();
     for (int w = 0; w < 2; w++) {
         const char *names[2] = {"K1C", "K1D"};

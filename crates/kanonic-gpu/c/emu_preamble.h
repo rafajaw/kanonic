@@ -44,6 +44,25 @@ static unsigned long long atomicMax(unsigned long long *p, unsigned long long v)
     }
     return old;
 }
+// A warp shuffle on the CPU: each thread posts its value, the BLOCK waits, each reads its source lane, the block waits
+// again (so a later shuffle cannot overwrite a value still to be read). Valid where every thread of the block calls it
+// the same number of times, and blocks of whole warps; outside the warp's 32 lanes the value is the caller's own.
+template <class T> static T k3q_emu_shfl(T v, unsigned src_lane) {
+    static T posted[1024];
+    unsigned t = threadIdx.x, base = t & ~31u;
+    posted[t] = v;
+    k3q_emu_bar->arrive_and_wait();
+    T r = src_lane < 32 && base + src_lane < blockDim.x ? posted[base + src_lane] : v;
+    k3q_emu_bar->arrive_and_wait();
+    return r;
+}
+template <class T> static T __shfl_down_sync(unsigned, T v, unsigned d) {
+    unsigned lane = threadIdx.x & 31u;
+    return k3q_emu_shfl(v, lane + d < 32 ? lane + d : lane);
+}
+template <class T> static T __shfl_xor_sync(unsigned, T v, unsigned m) {
+    return k3q_emu_shfl(v, (threadIdx.x & 31u) ^ m);
+}
 static long long __double_as_longlong(double x) {
     long long r;
     memcpy(&r, &x, sizeof r);

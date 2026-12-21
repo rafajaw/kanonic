@@ -9,8 +9,17 @@
 
 extern "C" int64_t emu_dense_dot(const int16_t *q, const int32_t *x, int n) {
     long long out = 0;
-    emu_launch(1, [&] { k3q_k1_dense(q, x, 1, n, &out); });
+    unsigned b = emu_threads() < K3Q_WARP ? K3Q_WARP : emu_threads();   // K1 runs whole warps (a warp a row)
+    emu_launch_n(1, b, [&] { k3q_k1_dense(q, x, 1, n, &out); });
     return out;
+}
+
+// K1 over `rows` rows in ONE launch at the card's block (K3Q_THREADS: 8 rows a block, a warp a row), as the backend
+// launches it: the row index across warps and blocks, a last block with fewer rows, and the per-row alignment.
+extern "C" void emu_k1_rows(const int16_t *q, const int32_t *x, int rows, int cols, int64_t *dots) {
+    unsigned per = K3Q_THREADS / K3Q_WARP;
+    emu_launch_n((unsigned)((rows + (int)per - 1) / (int)per), K3Q_THREADS,
+                 [&] { k3q_k1_dense(q, x, rows, cols, (long long *)dots); });
 }
 
 // K2's records through K2B with ONE vector: the backend's stores have no single-vector entry, and K2B's body is K2's.

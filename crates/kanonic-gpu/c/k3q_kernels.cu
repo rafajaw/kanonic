@@ -6,20 +6,65 @@
 #include <stddef.h>   /* offsetof: K3PDAM's item layout, asserted */
 
 #define K3Q_THREADS 256
+#define K3Q_WARP 32
 
-// K1: one block per row; dots[r] = Σ q[r][j] · x[j], exact in int64.
-extern "C" __global__ void k3q_k1_dense(const int16_t *q, const int32_t *x, int rows, int cols, long long *dots) {
-    __shared__ long long part[K3Q_THREADS];
-    int r = blockIdx.x, t = threadIdx.x;
-    if (r >= rows) return;
-    const int16_t *row = q + (size_t)r * (size_t)cols;
-    part[t] = k3q_dense_partial(row, x, t, cols, blockDim.x);
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (t < s) part[t] += part[t + s];
-        __syncthreads();
+// Sixteen bytes read in one load: the GPU's int4, and in the CPU emulation a 16-byte struct filled by memcpy (no
+// aliasing of the source's type). The caller checks the address is 16-byte aligned.
+#if defined(__CUDACC__)
+typedef int4 k3q_v16;
+static __device__ inline k3q_v16 k3q_load16(const void *p) { return *(const int4 *)p; }
+#else
+struct k3q_v16 {
+    int32_t x, y, z, w;
+};
+static __device__ inline k3q_v16 k3q_load16(const void *p) {
+    k3q_v16 v;
+    memcpy(&v, p, 16);
+    return v;
+}
+#endif
+
+// A warp's 32 values summed: lane 0 holds the sum. Every lane of the warp calls it.
+static __device__ inline long long k3q_warp_sum64(long long v) {
+    for (int s = K3Q_WARP / 2; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+    return v;
+}
+
+// Eight i16 weights (one 16-byte word, little-endian halves) against eight i32 activations (two words), in i64.
+static __device__ inline long long k3q_k1_mac8(k3q_v16 q, k3q_v16 xa, k3q_v16 xb) {
+    const int32_t qw[4] = {q.x, q.y, q.z, q.w}, xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    long long s = 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t u = (uint32_t)qw[i];
+        s += (long long)(int16_t)(uint16_t)(u & 0xffffu) * (long long)xv[2 * i];
+        s += (long long)(int16_t)(uint16_t)(u >> 16) * (long long)xv[2 * i + 1];
     }
-    if (t == 0) dots[r] = part[0];
+    return s;
+}
+
+// K1: a WARP a row, blockDim.x / 32 rows a block; dots[r] = Σ q[r][j] · x[j], exact in int64. A lane reads eight
+// weights a 16-byte load (and their eight activations) where the row's and the activation's addresses are 16-byte
+// aligned, the rest of the row (or all of it, unaligned) one value at a time; the lanes' partials are summed by
+// shuffles. Every sum is an integer sum, so neither the columns a lane takes nor the order changes a dot.
+extern "C" __global__ void k3q_k1_dense(const int16_t *q, const int32_t *x, int rows, int cols, long long *dots) {
+    int w = (int)(threadIdx.x / K3Q_WARP), lane = (int)(threadIdx.x % K3Q_WARP);
+    int r = (int)blockIdx.x * (int)(blockDim.x / K3Q_WARP) + w;
+    long long acc = 0;
+    if (r < rows) {
+        const int16_t *row = q + (size_t)r * (size_t)cols;
+        int c8 = 0;
+        if ((((uintptr_t)row | (uintptr_t)x) & 15u) == 0) {
+            c8 = cols & ~7;
+#if defined(__CUDACC__)
+#pragma unroll 4
+#endif
+            for (int c = lane * 8; c < c8; c += K3Q_WARP * 8)
+                acc += k3q_k1_mac8(k3q_load16(row + c), k3q_load16(x + c), k3q_load16(x + c + 4));
+        }
+        for (int c = c8 + lane; c < cols; c += K3Q_WARP) acc += (long long)row[c] * (long long)x[c];
+    }
+    acc = k3q_warp_sum64(acc);
+    if (lane == 0 && r < rows) dots[r] = acc;
 }
 
 // K2: one block per vector of n rows: the finest nonzero grid, the largest aligned magnitude, the base, then every
@@ -926,7 +971,6 @@ extern "C" __global__ void k3q_blake3_leaves(const uint8_t *prefix, int plen, co
 // the aligned sum) are per warp, in shared memory; every warp steps through the same barriers, and a warp past the
 // last row computes and writes nothing. Grid: ceil(rows / (blockDim.x / 32)).
 #define K3Q_MAX_BLOCKS 512
-#define K3Q_WARP 32
 #define K3Q_K3_ROWS (K3Q_THREADS / K3Q_WARP)
 #define K3Q_K3_PER_LANE (K3Q_MAX_BLOCKS / K3Q_WARP)
 /* Rows of at most this many 32-value blocks stage the activation in shared memory, each block at a stride of 33

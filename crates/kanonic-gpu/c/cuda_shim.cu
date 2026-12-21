@@ -488,12 +488,28 @@ extern "C" int64_t emu_dense_dot(const int16_t *q, const int32_t *x, int n) {
     int16_t *dq = up(q, n);
     int32_t *dx = up(x, n);
     long long *dd = up<long long>(nullptr, 1), out = 0;
-    K3Q_LAUNCH(k3q_k1_dense, 1u, shim_threads(), dq, dx, 1, n, dd);
+    K3Q_LAUNCH(k3q_k1_dense, 1u, shim_threads() < 32u ? 32u : shim_threads(), dq, dx, 1, n, dd);   // whole warps
     sync_check();
     down(&out, dd, 1);
     void *all[] = {dq, dx, dd};
     for (void *p : all) CK(cudaFree(p));
     return out;
+}
+
+// K1 over `rows` rows in ONE launch at the card's block (a warp a row, 8 rows a block). The activation lands on the
+// device at the host pointer's offset modulo 16 bytes, so a shifted activation takes the same (scalar) path there.
+extern "C" void emu_k1_rows(const int16_t *q, const int32_t *x, int rows, int cols, int64_t *dots) {
+    int16_t *dq = up(q, (size_t)rows * (size_t)cols);
+    size_t sh = ((uintptr_t)x & 15u) / 4u;
+    int32_t *dxb = up<int32_t>(nullptr, (size_t)cols + 4);
+    CK(cudaMemcpy(dxb + sh, x, 4 * (size_t)cols, cudaMemcpyHostToDevice));
+    long long *dd = up<long long>(nullptr, (size_t)rows);
+    unsigned per = K3Q_THREADS / K3Q_WARP;
+    K3Q_LAUNCH(k3q_k1_dense, (unsigned)((rows + (int)per - 1) / (int)per), (unsigned)K3Q_THREADS, dq, dxb + sh, rows, cols, dd);
+    sync_check();
+    down((long long *)dots, dd, (size_t)rows);
+    void *all[] = {dq, dxb, dd};
+    for (void *p : all) CK(cudaFree(p));
 }
 
 extern "C" int32_t emu_to_af1(const int64_t *dots, const int32_t *grids, int n, int32_t *out, uint64_t *sat, int *err) {

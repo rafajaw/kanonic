@@ -1337,7 +1337,9 @@ impl Device for CudaDevice {
     fn k1(&self, q: Buf, x: Buf, rows: usize, cols: usize, dots: Buf) {
         let (mut q, mut x, mut d) = (q, x, dots);
         let (mut r, mut c) = (rows as i32, cols as i32);
-        ok(self.cu.launch(self.k1, rows as u32, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut d)]));
+        // A warp a row (`k3q_k1_dense`): THREADS / 32 rows a block.
+        let blocks = rows.div_ceil(THREADS as usize / 32) as u32;
+        ok(self.cu.launch(self.k1, blocks, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut d)]));
     }
     fn has_fp64(&self) -> bool {
         true
