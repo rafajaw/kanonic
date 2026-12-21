@@ -156,6 +156,15 @@ fn get_number(a: &BTreeMap<String, String>, cmd: &str, name: &str, default: f64)
     crate::get_flag_with(a, &format!("kanonic-tools stream {cmd}"), name, "a number", |x: &f64| x.is_finite()).unwrap_or(default)
 }
 
+/// The kernel timer (`--kernel-times 1`) emptied just before the timed calls, so its rows count them alone: not the
+/// card's qualification at open, the preload or the warm-up. On a row split, the home card's timer.
+fn reset_ktime(gpu: &Option<(String, std::rc::Rc<kanonic_gpu::backend::GpuStats>)>) {
+    let t = gpu.as_ref().and_then(|(_, st)| st.ktime.borrow().clone());
+    if let Some(t) = t {
+        t.reset().unwrap_or_else(|e| panic!("--kernel-times: {e}"));
+    }
+}
+
 /// The per-kernel device time (`--kernel-times 1`), one line a kernel on stderr and the rows for the stats;
 /// `null` when the timer is off.
 fn ktime_rows(st: &kanonic_gpu::backend::GpuStats, tokens: usize) -> serde_json::Value {
@@ -256,6 +265,7 @@ pub fn main() {
                 0.0
             };
             let tl = t0.elapsed().as_secs_f64();
+            reset_ktime(&gpu);
             let mut st = model.new_state();
             let mut sites = Sites::new();
             let gi = model.tf(&format!("model.layers.{l}.input_layernorm.weight")).into_owned();
@@ -426,6 +436,7 @@ pub fn main() {
             } else {
                 0.0
             };
+            reset_ktime(&gpu);
             // Per call: the head's time and the draws' time; the drawn ids in position order.
             let (mut head_s, mut draw_s, mut drawn): (Vec<f64>, Vec<f64>, Vec<usize>) = (Vec::new(), Vec::new(), Vec::new());
             let mut base = 0;

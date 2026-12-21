@@ -211,6 +211,14 @@ impl KTimer {
         self.fold()?;
         Ok(self.totals.borrow().iter().map(|(n, &(c, ms))| (n.clone(), c, ms)).collect())
     }
+
+    /// Drop everything timed so far (the pending events folded, the totals cleared): a later [`KTimer::report`] counts
+    /// only the launches after this call.
+    pub fn reset(&self) -> Result<(), String> {
+        self.fold()?;
+        self.totals.borrow_mut().clear();
+        Ok(())
+    }
 }
 
 /// The driver, a context on the device `CudaOptions::ordinal` names, and the error-name lookup.
