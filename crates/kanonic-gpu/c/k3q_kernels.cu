@@ -72,61 +72,59 @@ extern "C" __global__ void k3q_k1_dense(const int16_t *q, const int32_t *x, int 
 // rows' saturation count and error flag; *amax_out and *gmin_out (the vector's, the same in every thread) are what the
 // machine's store observes (zero amax: an all-zero vector, nothing observed). It ends on a barrier, so a second call
 // may reuse its shared arrays.
+static __device__ k3q_i128 k3q_block_umax128(unsigned long long *lo_s, unsigned long long *hi_s, k3q_i128 v);
 static __device__ int32_t k3q_k2_body(const long long *dots, const int32_t *grids, int n, int32_t *out,
                                       unsigned long long *my_sat, int *my_err, k3q_i128 *amax_out, int32_t *gmin_out) {
-    __shared__ int gmin_s[K3Q_THREADS];
-    __shared__ int found_s[K3Q_THREADS];
-    __shared__ unsigned long long lo_s[K3Q_THREADS], hi_s[K3Q_THREADS];
-    __shared__ int base_s;
-    int t = threadIdx.x;
+    __shared__ int gmin_s[K3Q_WARP];
+    __shared__ int found_s[K3Q_WARP];
+    __shared__ unsigned long long lo_s[K3Q_WARP], hi_s[K3Q_WARP];
+    int t = threadIdx.x, lane = t % K3Q_WARP, wp = t / K3Q_WARP;
+    int nw = ((int)blockDim.x + K3Q_WARP - 1) / K3Q_WARP;
+    int nl = (int)blockDim.x - wp * K3Q_WARP < K3Q_WARP ? (int)blockDim.x - wp * K3Q_WARP : K3Q_WARP;
     int found = 0, gmin = 0;
     for (int i = t; i < n; i += blockDim.x) {
         if (dots[i] == 0) continue;
         if (!found || grids[i] < gmin) gmin = grids[i];
         found = 1;
     }
-    gmin_s[t] = gmin;
-    found_s[t] = found;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (t < s && found_s[t + s] && (!found_s[t] || gmin_s[t + s] < gmin_s[t])) {
-            gmin_s[t] = gmin_s[t + s];
-            found_s[t] = 1;
+    // The finest grid over the nonzero rows: each warp's by shuffles (a lane past the block's last thread not counted),
+    // then every thread combines the warps' (the same minimum whatever the order).
+    for (int s = K3Q_WARP / 2; s > 0; s >>= 1) {
+        int of = __shfl_down_sync(0xffffffffu, found, s), og = __shfl_down_sync(0xffffffffu, gmin, s);
+        if (lane + s < nl && of && (!found || og < gmin)) {
+            gmin = og;
+            found = 1;
         }
-        __syncthreads();
     }
+    if (lane == 0) {
+        gmin_s[wp] = gmin;
+        found_s[wp] = found;
+    }
+    __syncthreads();
+    found = 0;
+    gmin = 0;
+    for (int i = 0; i < nw; i++)
+        if (found_s[i] && (!found || gmin_s[i] < gmin)) {
+            gmin = gmin_s[i];
+            found = 1;
+        }
     int32_t base;
     k3q_i128 zero = {0, 0};
-    if (!found_s[0]) {
+    if (!found) {
         for (int i = t; i < n; i += blockDim.x) out[i] = 0;
         base = K3Q_AF1_ZERO_BASE;
         *amax_out = zero;
         *gmin_out = 0;
     } else {
-        int g0 = gmin_s[0];
+        int g0 = gmin;
         int e = 0;
         k3q_i128 amax = {0, 0};
         for (int i = t; i < n; i += blockDim.x) {
             k3q_i128 m = k3q_uabs(k3q_af1_aligned(dots[i], grids[i], g0, &e));
             if (k3q_ucmp(m, amax) > 0) amax = m;
         }
-        lo_s[t] = amax.lo;
-        hi_s[t] = amax.hi;
-        __syncthreads();
-        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-            if (t < s) {
-                k3q_i128 a = {lo_s[t], hi_s[t]}, b = {lo_s[t + s], hi_s[t + s]};
-                if (k3q_ucmp(b, a) > 0) {
-                    lo_s[t] = b.lo;
-                    hi_s[t] = b.hi;
-                }
-            }
-            __syncthreads();
-        }
-        k3q_i128 m = {lo_s[0], hi_s[0]};
-        if (t == 0) base_s = k3q_af1_base(m, g0);
-        __syncthreads();
-        base = base_s;
+        k3q_i128 m = k3q_block_umax128(lo_s, hi_s, amax);
+        base = k3q_af1_base(m, g0);
         for (int i = t; i < n; i += blockDim.x) {
             uint64_t s1 = 0;
             out[i] = k3q_kf19_encode(k3q_af1_aligned(dots[i], grids[i], g0, &e), g0, base, &s1, &e);
@@ -164,37 +162,45 @@ extern "C" __global__ void k3q_k2b_to_af1(const long long *dots, const int32_t *
     if (my_err) atomicOr(&err[k], 1);
 }
 
-// Block reductions for K5 over shared arrays of blockDim.x entries (a power of two); every thread calls them, and every
-// thread gets the result. Unsigned 128-bit max and 64-bit sum.
+// Block reductions: an unsigned 128-bit max and a 64-bit sum. Every thread calls them, and every thread gets the result.
+// Each warp reduces its lanes by shuffles (a lane past the block's last thread is not counted, so a block of fewer than
+// 32 threads, the CPU emulation's, reduces right), lane 0 posts the warp's value at its warp's index (the arrays need one
+// entry a warp), and after ONE barrier every thread combines the posted values itself (the same max or sum whatever the
+// order); a trailing barrier lets the next call reuse the arrays.
 static __device__ k3q_i128 k3q_block_umax128(unsigned long long *lo_s, unsigned long long *hi_s, k3q_i128 v) {
-    int t = threadIdx.x;
-    lo_s[t] = v.lo;
-    hi_s[t] = v.hi;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (t < s) {
-            k3q_i128 a = {lo_s[t], hi_s[t]}, b = {lo_s[t + s], hi_s[t + s]};
-            if (k3q_ucmp(b, a) > 0) {
-                lo_s[t] = b.lo;
-                hi_s[t] = b.hi;
-            }
-        }
-        __syncthreads();
+    int t = threadIdx.x, lane = t % K3Q_WARP, wp = t / K3Q_WARP;
+    int nw = ((int)blockDim.x + K3Q_WARP - 1) / K3Q_WARP;
+    int nl = (int)blockDim.x - wp * K3Q_WARP < K3Q_WARP ? (int)blockDim.x - wp * K3Q_WARP : K3Q_WARP;
+    for (int s = K3Q_WARP / 2; s > 0; s >>= 1) {
+        k3q_i128 o = {__shfl_down_sync(0xffffffffu, v.lo, s), __shfl_down_sync(0xffffffffu, v.hi, s)};
+        if (lane + s < nl && k3q_ucmp(o, v) > 0) v = o;
     }
+    if (lane == 0) {
+        lo_s[wp] = v.lo;
+        hi_s[wp] = v.hi;
+    }
+    __syncthreads();
     k3q_i128 r = {lo_s[0], hi_s[0]};
+    for (int i = 1; i < nw; i++) {
+        k3q_i128 b = {lo_s[i], hi_s[i]};
+        if (k3q_ucmp(b, r) > 0) r = b;
+    }
     __syncthreads();
     return r;
 }
 
 static __device__ unsigned long long k3q_block_sum64(unsigned long long *u_s, unsigned long long v) {
-    int t = threadIdx.x;
-    u_s[t] = v;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (t < s) u_s[t] += u_s[t + s];
-        __syncthreads();
+    int t = threadIdx.x, lane = t % K3Q_WARP, wp = t / K3Q_WARP;
+    int nw = ((int)blockDim.x + K3Q_WARP - 1) / K3Q_WARP;
+    int nl = (int)blockDim.x - wp * K3Q_WARP < K3Q_WARP ? (int)blockDim.x - wp * K3Q_WARP : K3Q_WARP;
+    for (int s = K3Q_WARP / 2; s > 0; s >>= 1) {
+        unsigned long long o = __shfl_down_sync(0xffffffffu, v, s);
+        if (lane + s < nl) v += o;
     }
-    unsigned long long r = u_s[0];
+    if (lane == 0) u_s[wp] = v;
+    __syncthreads();
+    unsigned long long r = 0;
+    for (int i = 0; i < nw; i++) r += u_s[i];
     __syncthreads();
     return r;
 }
@@ -700,7 +706,8 @@ static __device__ void k3q_k5_body(const long long *gd, const int32_t *gg, const
 
 // K5: `experts` MoE middles, one a block; blockIdx.x is the expert, its rows at e·n and its scale exponents
 // at e·n/32: the body with its MXFP8 tail.
-extern "C" __global__ void k3q_k5_moe_middle(const long long *gd, const int32_t *gg, const long long *ud,
+#define K3Q_K5_THREADS 512   /* K5's and K5D's block: 16 warps a vector (the backend's K5_THREADS) */
+extern "C" __global__ void __launch_bounds__(K3Q_K5_THREADS) k3q_k5_moe_middle(const long long *gd, const int32_t *gg, const long long *ud,
                                              const int32_t *ug, int n, const int16_t *tanh4, const uint16_t *sig,
                                              const int16_t *tanh25, int32_t *ga, int32_t *ua, int16_t *g9, int16_t *u9,
                                              long long *act, int32_t *aa, int32_t *ahat, int16_t *scale_exps,
@@ -713,7 +720,7 @@ extern "C" __global__ void k3q_k5_moe_middle(const long long *gd, const int32_t 
 
 // K5D: the DENSE middle (the shared expert's `mlp_bf16`), one vector a block: the same body, stopping at
 // the activation's AF1 store; its base to abase[blockIdx.x]. No MXFP8: the down product is a dense K1 dot.
-extern "C" __global__ void k3q_k5d_dense_middle(const long long *gd, const int32_t *gg, const long long *ud,
+extern "C" __global__ void __launch_bounds__(K3Q_K5_THREADS) k3q_k5d_dense_middle(const long long *gd, const int32_t *gg, const long long *ud,
                                                 const int32_t *ug, int n, const int16_t *tanh4, const uint16_t *sig,
                                                 const int16_t *tanh25, int32_t *ga, int32_t *ua, int16_t *g9,
                                                 int16_t *u9, long long *act, int32_t *aa, int32_t *abase,

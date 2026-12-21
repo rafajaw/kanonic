@@ -75,7 +75,7 @@ extern "C" void emu_dense_middle(const int64_t *gd, const int32_t *gg, const int
         }
     k3q_mid_stats st2[2];
     int err2[2] = {0, 0};
-    emu_launch(2, [&] {
+    emu_launch_n(2, K3Q_K5_THREADS, [&] {   // the card's block
         k3q_k5d_dense_middle(gd2.data(), gg2.data(), ud2.data(), ug2.data(), n, tanh4, sig, tanh25, ga2.data(), ua2.data(),
                              g92.data(), u92.data(), act2.data(), aa2.data(), ab2.data(), st2, err2);
     });
@@ -376,7 +376,7 @@ extern "C" void emu_moe_middle(const int64_t *gd, const int32_t *gg, const int64
         }
     k3q_mid_stats st2[2];
     int errs[2] = {0, 0};
-    emu_launch(2, [&] {
+    emu_launch_n(2, K3Q_K5_THREADS, [&] {   // the card's block
         k3q_k5_moe_middle(gd2.data(), gg2.data(), ud2.data(), ug2.data(), n, tanh4, sig, tanh25, ga2.data(), ua2.data(),
                           g92.data(), u92.data(), act2.data(), aa2.data(), ahat2.data(), se2.data(), st2, errs);
     });

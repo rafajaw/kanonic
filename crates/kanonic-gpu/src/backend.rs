@@ -84,6 +84,9 @@ impl K3pdaItem {
 
 const HOST_SHIFT: u32 = 40;
 
+/// K5's and K5D's block (`K3Q_K5_THREADS`, the kernels' `__launch_bounds__`): 16 warps a vector.
+pub const K5_THREADS: u32 = 512;
+
 fn host_split(b: Buf) -> (usize, usize) {
     ((b >> HOST_SHIFT) as usize, (b & ((1u64 << HOST_SHIFT) - 1)) as usize)
 }
@@ -1482,7 +1485,7 @@ impl Device for CudaDevice {
         let [mut t4, mut sg, mut t25] = tables;
         let (mut ga, mut ua, mut g9, mut u9, mut act, mut aa) = (w.ga, w.ua, w.g9, w.u9, w.act, w.aa);
         let (mut ah, mut se, mut st, mut er) = (ahat, se, w.stats, w.errs);
-        ok(self.cu.launch(self.k5, experts as u32, THREADS, &mut [
+        ok(self.cu.launch(self.k5, experts as u32, K5_THREADS, &mut [
             arg(&mut gd), arg(&mut gg), arg(&mut ud), arg(&mut ug), arg(&mut ni), arg(&mut t4), arg(&mut sg), arg(&mut t25),
             arg(&mut ga), arg(&mut ua), arg(&mut g9), arg(&mut u9), arg(&mut act), arg(&mut aa), arg(&mut ah), arg(&mut se),
             arg(&mut st), arg(&mut er),
@@ -1762,7 +1765,7 @@ impl Device for CudaDevice {
         let [mut t4, mut sg, mut t25] = tables;
         let (mut ga, mut ua, mut g9, mut u9, mut act, mut a) = (w.ga, w.ua, w.g9, w.u9, w.act, aa);
         let (mut ab, mut st, mut er) = (abase, w.stats, w.errs);
-        ok(self.cu.launch(self.k5d, vecs as u32, THREADS, &mut [
+        ok(self.cu.launch(self.k5d, vecs as u32, K5_THREADS, &mut [
             arg(&mut gd), arg(&mut gg), arg(&mut ud), arg(&mut ug), arg(&mut ni), arg(&mut t4), arg(&mut sg), arg(&mut t25),
             arg(&mut ga), arg(&mut ua), arg(&mut g9), arg(&mut u9), arg(&mut act), arg(&mut a), arg(&mut ab), arg(&mut st),
             arg(&mut er),

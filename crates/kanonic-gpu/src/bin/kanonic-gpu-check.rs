@@ -40,6 +40,7 @@
 //! opened, so a wrong one is refused with no card.
 
 use std::time::Instant;
+use kanonic_gpu::backend::K5_THREADS;
 use kanonic_gpu::cuda::{arg, Cuda, DevPtr};
 use kanonic_gpu::vectors::{read, read_af1b, Af1Batch, Record};
 
@@ -665,7 +666,7 @@ fn check_k5(cu: &Cuda, k5: *mut std::ffi::c_void, path: &str) -> (u64, u64) {
         let mut st = cu.zeros(MID_STATS * e).unwrap_or_else(|er| die(er));
         let mut er = cu.zeros(4 * e).unwrap_or_else(|er| die(er));
         let mut ni = n as i32;
-        run(cu.launch(k5, e as u32, THREADS, &mut [
+        run(cu.launch(k5, e as u32, K5_THREADS, &mut [
             arg(&mut gd), arg(&mut gg), arg(&mut ud), arg(&mut ug), arg(&mut ni), arg(&mut t4), arg(&mut sg), arg(&mut t25),
             arg(&mut ga), arg(&mut ua), arg(&mut g9), arg(&mut u9), arg(&mut act), arg(&mut aa), arg(&mut ah), arg(&mut se),
             arg(&mut st), arg(&mut er),
@@ -1004,7 +1005,7 @@ fn check_k5d(cu: &Cuda, k5d: *mut std::ffi::c_void, kgr: *mut std::ffi::c_void, 
         let (mut ga, mut ua, mut g9, mut u9, mut act, mut aa) = (z(4 * n), z(4 * n), z(2 * n), z(2 * n), z(8 * n), z(4 * n));
         let (mut ab, mut st, mut er) = (z(4), z(MID_STATS), z(4));
         let mut ni = n as i32;
-        run(cu.launch(k5d, 1, THREADS, &mut [
+        run(cu.launch(k5d, 1, K5_THREADS, &mut [
             arg(&mut dgd), arg(&mut dgg), arg(&mut dud), arg(&mut dug), arg(&mut ni), arg(&mut t4), arg(&mut sg), arg(&mut t25),
             arg(&mut ga), arg(&mut ua), arg(&mut g9), arg(&mut u9), arg(&mut act), arg(&mut aa), arg(&mut ab), arg(&mut st),
             arg(&mut er),

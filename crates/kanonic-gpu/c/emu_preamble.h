@@ -30,6 +30,7 @@ static std::barrier<> *k3q_emu_bar;
 #define __device__
 #define __shared__ static
 #define __syncthreads() k3q_emu_bar->arrive_and_wait()
+#define __launch_bounds__(n)
 static unsigned long long atomicAdd(unsigned long long *p, unsigned long long v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 static int atomicOr(int *p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 static unsigned atomicMax(unsigned *p, unsigned v) {
@@ -82,7 +83,7 @@ static unsigned emu_threads() {
 template <class F> static void emu_launch_n(unsigned grid, unsigned block, F body) {
     blockDim.x = block;
     gridDim.x = grid;
-    static std::barrier<> *bars[K3Q_K6P_THREADS + 1];   // one per block size (up to K6P's), made once, never freed
+    static std::barrier<> *bars[1024 + 1];   // one per block size (up to 1,024 threads), made once, never freed
     if (!bars[block]) bars[block] = new std::barrier<>((std::ptrdiff_t)block);
     std::barrier<> &bar = *bars[block];
     k3q_emu_bar = &bar;
