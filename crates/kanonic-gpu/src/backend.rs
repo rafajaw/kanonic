@@ -415,6 +415,12 @@ pub trait Device {
     /// the partials in `parts` (vecs·g entries each). A device that computes on the host returns the Sites; a GPU, `None`.
     #[allow(clippy::too_many_arguments)]
     fn k2mb(&self, dots: Buf, grids: Buf, n: usize, vecs: usize, g: usize, parts: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites>;
+    /// [`Device::k2mb`] at the KDA layer's one-token Q/K/V and g stores: on a card K2MB's three launches there whatever
+    /// [`Device::set_fused_store`] says (K2FB's one launch is slower there). This default: [`Device::k2mb`].
+    #[allow(clippy::too_many_arguments)]
+    fn k2mb_kda(&self, dots: Buf, grids: Buf, n: usize, vecs: usize, g: usize, parts: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
+        self.k2mb(dots, grids, n, vecs, g, parts, out, obs)
+    }
     /// The dense middle's two passes over `g` blocks, after K2M stored g and u: the element-wise Q6.9
     /// conversions and SiTU-GLU, then the activation's AF1 store (values at `mid.aa`, base at `mid.abase`). A device that
     /// computes on the host returns the Sites; a GPU leaves the counters and observations in `mid`.
@@ -1838,6 +1844,13 @@ impl Device for CudaDevice {
         ]));
         None
     }
+    fn k2mb_kda(&self, dots: Buf, grids: Buf, n: usize, vecs: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
+        // K2MB's three launches here, the fused stores kept for every other store.
+        let fused = self.fused_store.replace(false);
+        let h = self.k2mb(dots, grids, n, vecs, g, p, out, obs);
+        self.fused_store.set(fused);
+        h
+    }
     fn k2mb(&self, dots: Buf, grids: Buf, n: usize, vecs: usize, g: usize, p: &K2mParts, out: Buf, obs: &Af1Obs) -> Option<Sites> {
         let (mut d, mut gr, mut ni, mut gi) = (dots, grids, n as i32, g as i32);
         let (mut pf, mut pg, mut pl, mut ph) = (p.found, p.gmin, p.lo, p.hi);
@@ -3166,7 +3179,7 @@ impl<D: Device> GpuBackend<D> {
             let gq = blocks(d);
             let bp = s[26].get(&self.dev, &self.retired, 24 * 3 * gq);
             let bparts = |nb: usize| K2mParts { found: bp, gmin: bp + (4 * nb) as Buf, lo: bp + (8 * nb) as Buf, hi: bp + (16 * nb) as Buf };
-            let h_qkv = self.dev.k2mb(dqkv, gqkv, d, 3, gq, &bparts(3 * gq), cur, &o_qkv);
+            let h_qkv = self.dev.k2mb_kda(dqkv, gqkv, d, 3, gq, &bparts(3 * gq), cur, &o_qkv);
             self.k1_sharded(&names[3], &ws[3], xb, fad);
             self.dev.grids_from_base(res[3].1, xe, fa, fag);
             let h_fa = self.dev.to_af1_batch(fad, fag, fa, 1, mid, &o_fa);
@@ -3176,7 +3189,7 @@ impl<D: Device> GpuBackend<D> {
             self.dev.grids_from_base(res[5].1, xe, heads, bg);
             self.k1_sharded(&names[6], &ws[6], xb, gd);
             self.dev.grids_from_base(res[6].1, xe, d, gg);
-            let h_g = self.dev.k2mb(gd, gg, d, 1, gq, &bparts(gq), gv, &o_g);
+            let h_g = self.dev.k2mb_kda(gd, gg, d, 1, gq, &bparts(gq), gv, &o_g);
             let h_k9 = self.dev.k9(heads, dk, ring, block, &kb, &c, luts);
             self.dev.k6(st, dk, dv, heads, alpha, beta, kn, qn, v, o, at(10), at(11));
             let h_k8 = self.dev.k8(o, dv, heads, -24, onb, onw.e_rows[0], gate, on, gated, at(12), at(13), "rms_out_kda_head");

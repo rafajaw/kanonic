@@ -219,7 +219,8 @@ pub(crate) fn get_switch(a: &BTreeMap<String, String>, tool: &str, name: &str) -
 }
 
 /// The backend's options from the flags: `--gpu-off LIST` (kernel families, comma-separated: `mid`, `kda`,
-/// `norm`, `shared`, `katt`, `layer`, `mla`, `dsa`, `chunk`, `k2f`, `k13f`; an unknown one refused by name), `--gpu-fp64 1`,
+/// `norm`, `shared`, `katt`, `layer`, `mla`, `dsa`, `chunk`, `k2f`, `k13f`, `k6p`; an unknown one refused
+/// by name), `--gpu-fp64 1`,
 /// `--gpu-expert-budget-mb N`. TESTING, from the environment until the tools binary holds it: `K3Q_GPU_LIFETIME=1`.
 pub(crate) fn gpu_options(a: &BTreeMap<String, String>, tool: &str) -> kanonic_gpu::backend::GpuOptions {
     let mut o = kanonic_gpu::backend::GpuOptions::default();

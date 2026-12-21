@@ -347,6 +347,8 @@ fn every_flag_value_that_does_not_parse_is_refused_by_name() {
         (vec!["check-tokens", "--posts", none, "--section-times", "yes"], "kanonic check-tokens: --section-times `yes` is not 0 or 1"),
         (vec!["check-tokens", "--posts", none, "--gpu-off", "chunk,bogus"], "kanonic check-tokens: --gpu-off: `bogus` is not a kernel family"),
         (vec!["check-tokens", "--posts", none, "--gpu-off", "k2mf"], "kanonic check-tokens: --gpu-off: `k2mf` is not a kernel family"),
+        // A family the list holds passes, so the refusal names the one after it.
+        (vec!["check-tokens", "--posts", none, "--gpu-off", "k6p,bogus"], "kanonic check-tokens: --gpu-off: `bogus` is not a kernel family"),
         (vec!["check-tokens", "--posts", none, "--gpu-off", "batch"], "kanonic check-tokens: --gpu-off: `batch` is not a kernel family"),
         (vec!["check-tokens", "--posts", none, "--gpu-k2mf", "1"], "kanonic check-tokens: unknown flag --gpu-k2mf"),
         (vec!["check-tokens", "--posts", none, "--gpu-graphs", "1"], "kanonic check-tokens: unknown flag --gpu-graphs"),
