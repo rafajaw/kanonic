@@ -930,10 +930,11 @@ pub(crate) struct ExpertRoute {
     placed: Vec<Buf>,
 }
 
-/// The normed input of a whole KDA attention: the host's, or one already on the device (values, base).
+/// The normed input of a whole KDA attention: the host's, or the values of one already on the device (the input norm's
+/// output, so on RMS_OUT_GRID).
 pub(crate) enum KattInput<'a> {
     Host(&'a Af1),
-    Device(Buf, Buf),
+    Device(Buf),
 }
 
 type KattHs = (Option<Sites>, Option<Sites>, Option<Sites>, Option<Sites>, Option<(Sites, u64)>, Option<Sites>);
@@ -3108,7 +3109,17 @@ impl<D: Device> GpuBackend<D> {
         let sizes = [24 * d, 12 * d, 12 * d, 8 * fa, 4 * fa, 4 * fa, 8 * d, 4 * d, 8 * heads, 4 * heads, 8 * d, 4 * d, 4 * d, 2 * d, 2 * heads,
                      2 * d, 2 * d, 4 * d, 8 * d, 8 * d, 4 * d, 4 * d, 8 * hid, 4 * hid, 32 * go];
         let b: Vec<Buf> = sizes.iter().enumerate().map(|(k, &sz)| s[1 + k].get(&self.dev, &self.retired, sz)).collect();
-        let (dqkv, gqkv, cur, fad, fag, mid, zd, zg, bd, bg, gd, gg, gv) = (b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12]);
+        let (dqkv, cur, fad, mid, zd, zg, bd, gd, gv) = (b[0], b[2], b[3], b[5], b[6], b[7], b[8], b[10], b[12]);
+        // x is the input norm's output, on RMS_OUT_GRID (asserted below for a host input; a device input is the layer
+        // step's input norm, whose base is that constant): the grids of the six stores over x are resident (`e_rows + RMS_OUT_GRID`, as the MLA
+        // pass's), q/k/v's as one buffer (the K2MB's three vectors), not derived each token. z's (over f_a's store) is.
+        let gqkv = self.resident(&format!("{}#qkv-grids{RMS_OUT_GRID}", names[0]), 1, 3 * d, || {
+            let gr: Vec<i32> = ws[..3].iter().flat_map(|w| w.e_rows.iter().map(|&r| r + RMS_OUT_GRID)).collect();
+            Resident { weights: self.upload(bytes_of(&gr)), w_se: None, rows: 1, cols: 3 * d, packed: false }
+        })
+        .0;
+        let (fag, bg, gg) =
+            (self.resident_grids(&names[3], &ws[3], RMS_OUT_GRID), self.resident_grids(&names[5], &ws[5], RMS_OUT_GRID), self.resident_grids(&names[6], &ws[6], RMS_OUT_GRID));
         let (alpha, beta, qn, kn, v, gate, o, on, gated, od, og, part) = (b[13], b[14], b[15], b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24]);
         let obs_at = |i: usize| Af1Obs {
             base: at(2) + (4 * i) as Buf,
@@ -3124,22 +3135,23 @@ impl<D: Device> GpuBackend<D> {
         let parts = K2mParts { found: part, gmin: part + (4 * go) as Buf, lo: part + (8 * go) as Buf, hi: part + (16 * go) as Buf };
         // The input: written here with its base (the hook), or already on the device (the layer step). Either way the
         // observation words are zeroed by this write and RMS_OUT_GRID placed beside x's base.
-        let (xb, xe, og_scalar) = match x {
+        let (xb, og_scalar) = match x {
             KattInput::Host(xa) => {
+                assert_eq!(xa.e, RMS_OUT_GRID, "GPU backend: a KDA attention's input is the input norm's output, on RMS_OUT_GRID");
                 let _t = span("gpu.write");
                 let mut w = vec![0u8; lay.off[15]];
                 w[..4 * hid].copy_from_slice(bytes_of(&xa.vals));
                 w[lay.off[1]..lay.off[1] + 4].copy_from_slice(&xa.e.to_le_bytes());
                 w[lay.off[1] + 4..lay.off[1] + 8].copy_from_slice(&RMS_OUT_GRID.to_le_bytes());
                 self.tx_write(blk, &w);
-                (at(0), at(1), at(1) + 4)
+                (at(0), at(1) + 4)
             }
-            KattInput::Device(xv, xbase) => {
+            KattInput::Device(xv) => {
                 let _t = span("gpu.write");
                 let mut w = vec![0u8; lay.off[15] - lay.off[1]];
                 w[4..8].copy_from_slice(&RMS_OUT_GRID.to_le_bytes());
                 self.tx_write(at(1), &w);
-                (xv, xbase, at(1) + 4)
+                (xv, at(1) + 4)
             }
         };
         let c = KdaPrepConsts { ew: [taps[0].e_rows[0], taps[1].e_rows[0], taps[2].e_rows[0]], e_dt: dt.e_rows[0], branch_a, q_scale };
@@ -3171,9 +3183,8 @@ impl<D: Device> GpuBackend<D> {
         let hs;
         {
             let _t = span("gpu.kernel");
-            for (k, (_, e)) in res[..3].iter().enumerate() {
+            for k in 0..3 {
                 self.k1_sharded(&names[k], &ws[k], xb, dqkv + (8 * k * d) as Buf);
-                self.dev.grids_from_base(*e, xe, d, gqkv + (4 * k * d) as Buf);
             }
             // Q/k/v and g (each d long) over many blocks (K2MB), the partials in s[26].
             let gq = blocks(d);
@@ -3181,14 +3192,11 @@ impl<D: Device> GpuBackend<D> {
             let bparts = |nb: usize| K2mParts { found: bp, gmin: bp + (4 * nb) as Buf, lo: bp + (8 * nb) as Buf, hi: bp + (16 * nb) as Buf };
             let h_qkv = self.dev.k2mb_kda(dqkv, gqkv, d, 3, gq, &bparts(3 * gq), cur, &o_qkv);
             self.k1_sharded(&names[3], &ws[3], xb, fad);
-            self.dev.grids_from_base(res[3].1, xe, fa, fag);
             let h_fa = self.dev.to_af1_batch(fad, fag, fa, 1, mid, &o_fa);
             self.k1_sharded(&names[4], &ws[4], mid, zd);
             self.dev.grids_from_base(res[4].1, o_fa.base, d, zg);
             self.k1_sharded(&names[5], &ws[5], xb, bd);
-            self.dev.grids_from_base(res[5].1, xe, heads, bg);
             self.k1_sharded(&names[6], &ws[6], xb, gd);
-            self.dev.grids_from_base(res[6].1, xe, d, gg);
             let h_g = self.dev.k2mb_kda(gd, gg, d, 1, gq, &bparts(gq), gv, &o_g);
             let h_k9 = self.dev.k9(heads, dk, ring, block, &kb, &c, luts);
             self.dev.k6(st, dk, dv, heads, alpha, beta, kn, qn, v, o, at(10), at(11));
@@ -6710,7 +6718,7 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
             // 2. The input norm (K8 as ONE head over the hidden width; its gated output unused).
             keep(self.dev.knm(xin, None, kanonic_machine::state::P_GRID, hid, w_in_b.expect("the whole layer"), w_in.as_ref().expect("the whole layer").e_rows[0], unit_b, gsc, gh, nsc, npart, npart2, xn, ob(2), ob(10), "", "rms_out_hidden"));
             // 3. The whole KDA attention, on the normed vector where K8 left it.
-            kp = self.kda_attention_launch(layer, state, KattInput::Device(xn, og_scalar), hid, t, exp_a, branch_a, q_scale, luts);
+            kp = self.kda_attention_launch(layer, state, KattInput::Device(xn), hid, t, exp_a, branch_a, q_scale, luts);
             let kpr = kp.as_ref().expect("GPU backend: the layer step's attention was declined after its shapes were accepted");
             let (av, abase) = Self::katt_output(kpr);
             // 4. The residual add: mid (from zero at a block start, into the spare row; otherwise p's row in place).
@@ -7000,7 +7008,8 @@ mod release_tests {
         let dev = HostDevice::default();
         let (mem, calls, once) = (dev.memory(), dev.calls(), dev.get_one_shot_fault_slot());
         let b = GpuBackend::new(dev);
-        let x = Af1 { vals: vec![16i32, 16], e: 0 };
+        // The input norm's output, on its fixed grid (the attention asserts it).
+        let x = Af1 { vals: vec![16i32, 16], e: kanonic_machine::ops::RMS_OUT_GRID };
         let exp_a = [0i16];
         let mut state = KdaLayerState::new(1, 2);
         let before = calls.get();
