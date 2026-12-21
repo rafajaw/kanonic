@@ -328,11 +328,11 @@ pub fn main() {
             };
             let device = gpu.as_ref().map(|(name, st)| {
                 eprintln!(
-                    "GPU {name}: {} dense and {} expert products served, {} declined; {} tensors, {} bytes uploaded; {} MoE middles ({} host fetches); {} KDA steps ({} state uploads, {} syncs); {} KDA norms; {} dense MLPs chained; {} chained-call transfers; {} whole KDA attentions; {} whole-layer steps; {} FFN-half steps; {} MLA cores ({} mirror rows uploaded); {} DSA score sets ({} key rows uploaded); {} dp4a expert products; {} chunked layer steps ({} token-layers, {} grouped expert pairs); {} chunked MLA halves ({} token-layers); {} chunked FFN halves ({} token-layers)",
+                    "GPU {name}: {} dense and {} expert products served, {} declined; {} tensors, {} bytes uploaded; {} MoE middles ({} host fetches); {} KDA steps ({} state uploads, {} syncs); {} KDA norms; {} dense MLPs chained; {} chained-call transfers; {} whole KDA attentions; {} whole-layer steps; {} FFN-half steps; {} MLA cores ({} mirror rows uploaded); {} DSA score sets ({} key rows uploaded); {} dp4a expert products; {} chunked layer steps ({} token-layers, {} grouped expert pairs); {} chunked FFN halves ({} token-layers)",
                     st.dense_calls.get(), st.expert_calls.get(), st.declined.get(), st.tensors_uploaded.get(), st.bytes_uploaded.get(),
                     st.mid_calls.get(), st.host_fetches.get(), st.kda_calls.get(), st.kda_uploads.get(), st.kda_syncs.get(), st.norm_calls.get(), st.shared_calls.get(), st.transfers.get(),
                     st.katt_calls.get(), st.layer_calls.get(), st.ffn_calls.get(), st.mla_calls.get(), st.mla_rows.get(), st.dsa_calls.get(), st.dsa_rows.get(), st.dp4a_products.get(),
-                    st.chunk_calls.get(), st.chunk_tokens.get(), st.grouped_pairs.get(), st.mla_chunk_calls.get(), st.mla_chunk_tokens.get(),
+                    st.chunk_calls.get(), st.chunk_tokens.get(), st.grouped_pairs.get(),
                     st.ffn_chunk_calls.get(), st.ffn_chunk_tokens.get()
                 );
                 super::gpu::report_levers(st);
@@ -345,7 +345,6 @@ pub fn main() {
                     "mla_calls": st.mla_calls.get(), "mla_rows": st.mla_rows.get(), "dsa_calls": st.dsa_calls.get(), "dsa_rows": st.dsa_rows.get(),
                     "dp4a_products": st.dp4a_products.get(),
                     "chunk_calls": st.chunk_calls.get(), "chunk_tokens": st.chunk_tokens.get(), "grouped_pairs": st.grouped_pairs.get(),
-                    "mla_chunk_calls": st.mla_chunk_calls.get(), "mla_chunk_tokens": st.mla_chunk_tokens.get(),
                     "ffn_chunk_calls": st.ffn_chunk_calls.get(), "ffn_chunk_tokens": st.ffn_chunk_tokens.get(),
                     "shard_products": st.shard_products.get(), "shard_expert_batches": st.shard_expert_batches.get(),
                     "w2_placed_slots": st.w2_placed_slots.get(), "w2_second_slots": st.w2_second_slots.get(),

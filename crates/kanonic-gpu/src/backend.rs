@@ -2460,10 +2460,7 @@ pub struct GpuStats {
     pub chunk_tokens: Cell<u64>,
     /// The (token, slot) expert pairs run by the chunk's grouped expert chain.
     pub grouped_pairs: Cell<u64>,
-    /// MLA attention halves the model ran over a chunk with this backend's products, and their token-layers.
-    pub mla_chunk_calls: Cell<u64>,
-    pub mla_chunk_tokens: Cell<u64>,
-    /// FFN halves run ALONE over a chunk (an MLA layer's, after its chunked attention half), and their
+    /// FFN halves run ALONE over a chunk (an MLA layer's, after its attention halves), and their
     /// token-layers.
     pub ffn_chunk_calls: Cell<u64>,
     pub ffn_chunk_tokens: Cell<u64>,
@@ -6029,16 +6026,6 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
 
     /// 2,048 tokens on the FP64 route (it pays from long chunks only: 6.9× a layer's dense products at 2,048 on an
     /// H100, 0.35× at 128) unless its self-test refused it; 128 otherwise.
-    /// Yes unless the chunk is switched off (`--gpu-off chunk`, the card's A/B), as the KDA layer's chunk.
-    fn take_mla_chunk(&self, tokens: usize) -> bool {
-        if self.nochunk {
-            return false;
-        }
-        self.stats.mla_chunk_calls.set(self.stats.mla_chunk_calls.get() + 1);
-        self.stats.mla_chunk_tokens.set(self.stats.mla_chunk_tokens.get() + tokens as u64);
-        true
-    }
-
     fn replay_tile(&self) -> usize {
         if self.fp64.is_some() && self.fp64_ok.get() != Some(false) {
             2048

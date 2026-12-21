@@ -45,8 +45,6 @@ struct Run {
     expert_bytes_peak: u64,
     expert_evictions: u64,
     grouped_pairs: u64,
-    mla_chunk_calls: u64,
-    mla_chunk_tokens: u64,
     mla_calls: u64,
     dsa_calls: u64,
     ffn_chunk_calls: u64,
@@ -153,8 +151,6 @@ fn run_opts(sizes: &[usize], n: usize, big: bool, fault: Option<WeightFault>, bu
         expert_bytes_peak: stats.expert_bytes_peak.get(),
         expert_evictions: stats.expert_evictions.get(),
         grouped_pairs: stats.grouped_pairs.get(),
-        mla_chunk_calls: stats.mla_chunk_calls.get(),
-        mla_chunk_tokens: stats.mla_chunk_tokens.get(),
         mla_calls: stats.mla_calls.get(),
         dsa_calls: stats.dsa_calls.get(),
         ffn_chunk_calls: stats.ffn_chunk_calls.get(),
@@ -246,7 +242,7 @@ fn a_chunked_layer_equals_the_cpu_token_by_token() {
         // halves chunked).
         assert_eq!(r.grouped_pairs, toks * (layers + mla) * m.cfg.num_experts_per_token as u64, "chunks {sizes:?}: every chunked token's experts run grouped (no budget)");
         assert_eq!(r.ffn_calls, n as u64 * (m.cfg.num_hidden_layers as u64 - layers) - n as u64 * dense_layers(&m), "chunks {sizes:?}: the FFN halves alone are the other MoE layers'");
-        assert_eq!((r.mla_chunk_calls, r.mla_chunk_tokens), (calls * mla, toks * mla), "chunks {sizes:?}: the MLA halves chunked");
+        assert_eq!(r.mla_halves, n as u64 * mla, "chunks {sizes:?}: every token's MLA attention half one device chain, in order");
         assert_eq!((r.mla_calls, r.dsa_calls), (n as u64 * mla, n as u64 * dsa), "chunks {sizes:?}: every token's MLA core and DSA scores on the device");
         // Every chunked MLA attention half's FFN halves ran over the chunk too (the fixture's MLA layers are MoE).
         assert_eq!((r.ffn_chunk_calls, r.ffn_chunk_tokens), (calls * mla, toks * mla), "chunks {sizes:?}: the MLA layers' FFN halves chunked");
@@ -266,7 +262,7 @@ fn dense_layers(m: &Model) -> u64 {
 #[test]
 fn a_chunk_from_a_large_state_equals_the_cpu() {
     let r = run(&[16, 3], 22, true, None);
-    assert!(r.chunk_calls > 0 && r.mla_chunk_calls > 0, "the chunks were taken");
+    assert!(r.chunk_calls > 0 && r.ffn_chunk_calls > 0, "the chunks were taken (the MLA layers' FFN halves too)");
 }
 
 /// A chunk of one is the one-token step, and an armed fault keeps every token on the one-token path (the device declines
@@ -274,7 +270,7 @@ fn a_chunk_from_a_large_state_equals_the_cpu() {
 #[test]
 fn a_chunk_of_one_and_an_armed_fault_take_the_one_token_step() {
     let r = run(&[1], 9, false, None);
-    assert_eq!((r.chunk_calls, r.chunk_tokens, r.mla_chunk_calls, r.ffn_chunk_calls), (0, 0, 0, 0), "a chunk of one takes the one-token step");
+    assert_eq!((r.chunk_calls, r.chunk_tokens, r.ffn_chunk_calls), (0, 0, 0), "a chunk of one takes the one-token step");
     // A one-token MLA pass runs on the device as ONE chain (`mla_front` + `mla_back`): every MLA layer of every token,
     // its products and their AF1 stores inside the chain, so no product group and no stored product goes through the
     // host's round trip. Every value and Sites equal the CPU's (`run`).
@@ -283,7 +279,7 @@ fn a_chunk_of_one_and_an_armed_fault_take_the_one_token_step() {
     assert_eq!((r.bf16_groups, r.bf16_stored), (0, 0), "a one-token MLA pass: no product through the host's round trip");
     let f = WeightFault { tensor: "model.layers.1.self_attn.o_proj.weight".into(), row: 3, col: 5, delta: 900 };
     let r = run(&[8], 9, false, Some(f));
-    assert_eq!((r.chunk_calls, r.chunk_tokens, r.mla_chunk_calls, r.ffn_chunk_calls), (0, 0, 0, 0), "an armed fault keeps the one-token path");
+    assert_eq!((r.chunk_calls, r.chunk_tokens, r.ffn_chunk_calls), (0, 0, 0), "an armed fault keeps the one-token path");
     assert_eq!(r.bf16_groups, 0, "an armed fault keeps every product one by one (each hook keeps its product)");
     assert_eq!(r.mla_halves, 0, "an armed fault keeps the MLA pass on the host");
     assert_eq!(r.bf16_stored, 0, "an armed fault stores every product on the host (each hook keeps its product)");
@@ -320,14 +316,14 @@ fn a_step_routed_on_the_device_equals_the_cpu() {
 #[test]
 fn the_chunk_switched_off_takes_the_one_token_step() {
     let r = run_budget(&[16, 3], 19, false, None, None, false, None);
-    assert_eq!((r.chunk_calls, r.chunk_tokens, r.grouped_pairs, r.mla_chunk_calls, r.ffn_chunk_calls), (0, 0, 0, 0, 0), "the switch keeps every token on the one-token step");
+    assert_eq!((r.chunk_calls, r.chunk_tokens, r.grouped_pairs, r.ffn_chunk_calls), (0, 0, 0, 0), "the switch keeps every token on the one-token step");
     assert!(r.layer_calls > 0, "the premise: the one-token whole-layer step ran");
 }
 
 /// The MLA chunk where the indexer CHOOSES. The fixture's top-k (4096) is above every position, so its
 /// selection is every position so far and the indexer's query and head weights change no output (a fault seeded in
 /// either passes the tests above). At a top-k of 3 over 22 positions the scores choose each query's attention set: still equal
-/// to the CPU token by token, the MLA chunk taken.
+/// to the CPU token by token, each MLA attention half on the device in order and the FFN halves over the chunk.
 #[test]
 fn an_mla_chunk_whose_indexer_chooses_equals_the_cpu() {
     let k = 3;
@@ -335,5 +331,5 @@ fn an_mla_chunk_whose_indexer_chooses_equals_the_cpu() {
     let n = 22;
     assert!(n > k && m.cfg.dsa.as_ref().is_some_and(|d| d.index_topk == k), "the premise: fewer selected than positions");
     let r = run_budget(&[16, 3], n, false, None, None, true, Some(k));
-    assert!(r.mla_chunk_calls > 0, "the MLA chunk was taken");
+    assert!(r.mla_halves > 0 && r.ffn_chunk_calls > 0, "the MLA halves on the device in order, their FFN halves over the chunk");
 }

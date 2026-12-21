@@ -109,7 +109,7 @@ fn a_sharded_stream_is_the_one_device_stream_and_splits_the_products() {
             if extra.contains(&"--gpu-w2-placed") && counter(&st, "w2_placed_slots") == 0 {
                 fails.push(format!("layer {l} {name}: no w2 batch ran on a placement"));
             }
-            if counter(&st, "chunk_calls") + counter(&st, "mla_chunk_calls") + counter(&st, "ffn_chunk_calls") != 0 {
+            if counter(&st, "chunk_calls") + counter(&st, "ffn_chunk_calls") != 0 {
                 fails.push(format!("layer {l} {name}: a chunked step was taken on the split"));
             }
         }

@@ -102,7 +102,7 @@ fn a_chunked_stream_is_the_one_token_stream_and_takes_the_chunk() {
         let (rc, log) = run(1, &sout, &st1p, &[], true);
         assert_eq!(rc, 0, "layer {l} at chunk 1: {log}");
         let st1 = read_json(Path::new(&st1p));
-        if counter(&st1, "chunk_calls") + counter(&st1, "mla_chunk_calls") != 0 {
+        if counter(&st1, "chunk_calls") + counter(&st1, "ffn_chunk_calls") != 0 {
             fails.push(format!("layer {l}: a chunk counted at --chunk 1"));
         }
         let want = std::fs::read(&sout).expect("the one-token state");
@@ -139,19 +139,16 @@ fn a_chunked_stream_is_the_one_token_stream_and_takes_the_chunk() {
                 calls += wc;
                 toks += wt;
             }
-            let (kc, kt, mc, mt) = match *kind {
-                "kda+moe" => (calls, toks, 0, 0),
-                "mla" => (0, 0, calls, toks),
-                _ => (0, 0, 0, 0),
-            };
-            let got = (counter(&st, "chunk_calls"), counter(&st, "chunk_tokens"), counter(&st, "mla_chunk_calls"), counter(&st, "mla_chunk_tokens"));
-            if got != (kc, kt, mc, mt) {
-                fails.push(format!("layer {l} ({kind}) {name}: chunk counters (layer calls, tokens, MLA calls, tokens) {got:?}, expected {:?}", (kc, kt, mc, mt)));
+            let (kc, kt) = if *kind == "kda+moe" { (calls, toks) } else { (0, 0) };
+            let got = (counter(&st, "chunk_calls"), counter(&st, "chunk_tokens"));
+            if got != (kc, kt) {
+                fails.push(format!("layer {l} ({kind}) {name}: chunk counters (layer calls, tokens) {got:?}, expected {:?}", (kc, kt)));
             }
-            // An MLA layer's FFN halves run over the chunk with its attention half (the fixture's are MoE).
+            // An MLA layer's FFN halves run over the chunk after its attention halves, in order (the fixture's are MoE).
+            let want_ffn = if *kind == "mla" { (calls, toks) } else { (0, 0) };
             let ffn = (counter(&st, "ffn_chunk_calls"), counter(&st, "ffn_chunk_tokens"));
-            if ffn != (mc, mt) {
-                fails.push(format!("layer {l} ({kind}) {name}: FFN chunk counters {ffn:?}, expected {:?}", (mc, mt)));
+            if ffn != want_ffn {
+                fails.push(format!("layer {l} ({kind}) {name}: FFN chunk counters {ffn:?}, expected {want_ffn:?}"));
             }
         }
     }

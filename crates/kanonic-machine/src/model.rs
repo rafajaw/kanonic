@@ -665,12 +665,6 @@ pub trait MatmulBackend {
     fn replay_tile(&self) -> usize {
         128
     }
-    /// Whether the model runs an MLA layer's attention half over a chunk of `tokens` with this backend's products
-    /// ([`Model::mla_chunk_step`]), counted when it does (the model takes the chunk once this says yes).
-    /// `false` (the default) keeps every token's half on the one-token path.
-    fn take_mla_chunk(&self, _tokens: usize) -> bool {
-        false
-    }
 }
 
 /// Spec §1: the config values K3-Q FIXES instead of reading. A config naming another value describes a different
@@ -1747,9 +1741,7 @@ impl Model {
     /// **Spec §6.5: the DSA lightning indexer and the selection**: `q_I = W_wq_b · c_q`, `k_I = LN(W_wk · x)` appended to
     /// the cache, `w_I = W_weights_proj · x`, one exact score per cached position, and `S_t` ascending. Here: `S_t` from
     /// the pass's indexer query `qi`, key `ki` and head weights `wi` (made by [`Model::mla_step`] from its grouped
-    /// products, and by [`Model::mla_chunk_step`]): the key appended, every
-    /// cached position scored (on the device when the backend takes it), and `S_t`. ONE implementation for
-    /// [`Model::mla_step`] and [`Model::mla_chunk_step`].
+    /// products): the key appended, every cached position scored (on the device when the backend takes it), and `S_t`.
     fn select_dsa(&self, l: usize, qi: &Af1, ki: Vec<i32>, wi: &Af1, ms: &mut MlaLayerState) -> Vec<usize> {
         let d = self.cfg.dsa.as_ref().expect("a DSA layer has a dsa_config");
         let (hh, dd, k) = (d.index_num_heads, d.index_head_dim, d.index_topk);
@@ -2045,8 +2037,8 @@ impl Model {
         Some(back.out)
     }
 
-    /// The rest of an MLA pass once its cache row is appended and `S_t` chosen, ONE implementation for
-    /// [`Model::mla_step`] and [`Model::mla_chunk_step`]: the attention set (`sel` itself in every honest run), `sel`
+    /// The rest of an MLA pass once its cache row is appended and `S_t` chosen ([`Model::mla_step`]'s): the attention
+    /// set (`sel` itself in every honest run), `sel`
     /// kept as `ms.sel`, a lazy replay's rows derived, the gate (`gate`, called here so its product keeps its place in the
     /// pass), the core (on the device when the backend takes it), a lazy replay's other rows dropped, and the core's
     /// Sites. Returns the gated values, on `MLA_V_GRID`.
@@ -2936,125 +2928,18 @@ impl Model {
         Some(mids)
     }
 
-    /// An MLA layer's attention half over a CHUNK of tokens, under [`Self::layer_device_chunk_step`]'s rule
-    /// (no fault armed, nothing captured, no snapshot callback, two tokens or more) and only when the backend takes the
-    /// chunk ([`MatmulBackend::take_mla_chunk`]). The half is driven from the host, and each token's values are
-    /// [`Self::layer_attn_half`]'s with [`Self::mla_step`]'s; only the products move:
-    /// 1. per token, the mix, the snapshot at a block start and the norm;
-    /// 2. ONE product per weight over the chunk for each product that reads only a token's own input (q_a,
-    ///    kv_a_proj_with_mqa, g_proj, the indexer's wk and weights_proj), then per token the q latent's norm and the cache
-    ///    row's encoding and norm;
-    /// 3. ONE product per weight for the products of those (q_b and the indexer's wq_b on the normed q latents, kv_b on
-    ///    the normed cache rows);
-    /// 4. per token IN ORDER: the cache row appended with its derived k/v, the indexer's key appended, every position so
-    ///    far scored and `S_t` chosen, the core ([`Self::select_dsa`] and [`Self::attend_mla`], the one-token pass's own):
-    ///    token t's query reads the cache up to its own position and no later one;
-    /// 5. ONE o_proj product over the chunk, then per token the residual.
-    ///
-    /// Each product is [`Self::dots_bf16_many`]'s, each equal to the one-token product. Returns each token's
-    /// post-attention residual (B10), with every `ps[t]` emptied and `b_lists[t]` advanced as [`Self::layer_attn_half`]
-    /// leaves them; `None` leaves everything untouched.
-    fn mla_chunk_step(&self, l: usize, ps: &mut [Vec<i64>], b_lists: &mut [Vec<Vec<i64>>], st_layer: &mut LayerState, sites: &mut Sites, snapping: bool) -> Option<Vec<Vec<i64>>> {
+    /// An MLA layer's attention halves over a CHUNK one token at a time, IN ORDER, through the one-token path
+    /// ([`Self::layer_attn_half`]: the device's MLA pass where it takes it), so that the FFN halves then run over the
+    /// chunk. Under a device, no fault armed, nothing captured, no snapshot callback, two tokens or more and an MLA layer;
+    /// each token's values are the one-token step's. Returns each token's post-attention residual with `ps` and `b_lists`
+    /// as [`Self::layer_attn_half`] leaves them; `None` leaves everything untouched.
+    fn mla_ordered_step(&self, l: usize, ps: &mut [Vec<i64>], b_lists: &mut [Vec<Vec<i64>>], st_layer: &mut LayerState, sites: &mut Sites, snapping: bool) -> Option<Vec<Vec<i64>>> {
         let n = ps.len();
-        if n < 2 {
+        if n < 2 || snapping || self.backend().is_none() || !self.device_hooks_ok() || self.cfg.layer_kind(l) != LayerKind::Mla {
             return None;
         }
-        let b = self.backend()?;
-        let cfg = &self.cfg;
-        if !self.device_hooks_ok() || snapping || cfg.layer_kind(l) != LayerKind::Mla {
-            return None;
-        }
-        let LayerState::Mla(ms) = st_layer else { return None };
-        if !b.take_mla_chunk(n) {
-            return None;
-        }
-        let _s = crate::timing::span("layer.mla_chunk");
-        let (h_n, dn, dvh) = (cfg.num_attention_heads, cfg.qk_nope_head_dim, cfg.v_head_dim);
-        let pre = format!("model.layers.{l}.self_attn.");
-        let dsa = cfg.is_dsa(l);
-        let block_start = l % cfg.attn_res_block_size == 0;
-        let many = |name: &str, xs: &[Af1]| {
-            let v = self.dots_bf16_many(name, xs);
-            assert_eq!(v.len(), xs.len(), "a backend returned the wrong number of products for `{name}`");
-            v
-        };
-        // 1. The half's input per token (`layer_attn_half`'s first lines; its fault hook and boundaries are off here).
-        let mut kept: Vec<Option<Vec<i64>>> = Vec::with_capacity(n);
-        let mut xas: Vec<Af1> = Vec::with_capacity(n);
-        for t in 0..n {
-            let x = self.attn_mix(l, &ps[t], &b_lists[t], sites);
-            if block_start {
-                b_lists[t].push(std::mem::take(&mut ps[t]));
-                kept.push(None);
-            } else {
-                kept.push(Some(std::mem::take(&mut ps[t])));
-            }
-            xas.push(Af1 { vals: self.attn_norm(l, &x, sites), e: RMS_OUT_GRID });
-        }
-        // 2. The products of each token's own input; per token the q latent's norm and the cache row.
-        let qa = many(&format!("{pre}q_a_proj.weight"), &xas);
-        let kva = many(&format!("{pre}kv_a_proj_with_mqa.weight"), &xas);
-        let g = many(&format!("{pre}g_proj.weight"), &xas);
-        let (wk, wp) = if dsa {
-            (many(&format!("{pre}indexer.wk.weight"), &xas), many(&format!("{pre}indexer.weights_proj.weight"), &xas))
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        drop(xas);
-        let qa_norm = format!("{pre}q_a_layernorm.weight");
-        let qa_w = self.tf(&qa_norm);
-        let mut qans: Vec<Af1> = Vec::with_capacity(n);
-        let mut rows: Vec<(Vec<i32>, Vec<i32>)> = Vec::with_capacity(n);
-        let mut ckvs: Vec<Af1> = Vec::with_capacity(n);
-        for t in 0..n {
-            let qan = rmsnorm_af1(&qa[t].to_af1(sites), &qa_w, &qa_norm, "rms_out_q_a", sites);
-            qans.push(Af1 { vals: qan, e: RMS_OUT_GRID });
-            let (c_kv, k_rot) = self.encode_cache_row(&kva[t], sites);
-            ckvs.push(self.norm_c_kv(&pre, &c_kv, sites));
-            rows.push((c_kv, k_rot));
-        }
-        drop((qa, kva));
-        // 3. The products of those.
-        let qb = many(&format!("{pre}q_b_proj.weight"), &qans);
-        let kvb = many(&format!("{pre}kv_b_proj.weight"), &ckvs);
-        let wqb = if dsa { many(&format!("{pre}indexer.wq_b.weight"), &qans) } else { Vec::new() };
-        drop((qans, ckvs));
-        // 4. Per token in order: the append, the selection over the positions so far, the core.
-        let (hh, dd) = cfg.dsa.as_ref().map_or((0, 0), |d| (d.index_num_heads, d.index_head_dim));
-        let mut gated: Vec<Af1> = Vec::with_capacity(n);
-        for (t, (c_kv, k_rot)) in rows.into_iter().enumerate() {
-            let q = qb[t].to_af1(sites);
-            let (k_pass, v_row) = Self::store_kv(&kvb[t], h_n, dn, dvh, sites, true);
-            ms.c_kv.push(c_kv);
-            ms.k_rot.push(k_rot);
-            ms.k_pass.push(k_pass);
-            ms.v.push(v_row);
-            let sel: Vec<usize> = if dsa {
-                let qi = wqb[t].to_af1(sites);
-                let ki = self.make_dsa_key(&pre, &wk[t], hh, dd, sites);
-                let wi = wp[t].to_af1(sites);
-                self.select_dsa(l, &qi, ki, &wi, ms)
-            } else {
-                (0..ms.c_kv.len()).collect()
-            };
-            let gt = &g[t];
-            let vals = self.attend_mla(l, &q, sel, |s| sig_gate_q115(&gt.to_af1(s), &self.luts, s), ms, sites);
-            gated.push(Af1 { vals, e: MLA_V_GRID });
-        }
-        // 5. o_proj over the chunk; per token the residual (`layer_attn_half`'s last lines).
-        let os = many(&format!("{pre}o_proj.weight"), &gated);
-        let mut mids: Vec<Vec<i64>> = Vec::with_capacity(n);
-        for (o, k) in os.iter().zip(kept) {
-            let a = o.to_af1(sites);
-            mids.push(match k {
-                None => Self::af1_to_p(&a, sites),
-                Some(mut pv) => {
-                    Self::add_af1_into_p(&mut pv, &a, sites);
-                    pv
-                }
-            });
-        }
-        Some(mids)
+        let _s = crate::timing::span("layer.mla_ordered");
+        Some((0..n).map(|t| self.layer_attn_half(l, t, &mut ps[t], &mut b_lists[t], st_layer, sites, None)).collect())
     }
 
     /// ONE token through ONE layer — the per-layer body of [`Self::step_chunk`],
@@ -3488,9 +3373,9 @@ impl Model {
             }
             return;
         }
-        // An MLA layer's attention half over the whole chunk; each token's FFN half after it, as the
-        // one-token step runs it (the FFN half reads no state).
-        if let Some(mids) = self.mla_chunk_step(l, ps, b_lists, st_layer, sites, snap.is_some()) {
+        // An MLA layer's attention halves token by token in order on the device, then its FFN halves (the FFN half reads
+        // no state).
+        if let Some(mids) = self.mla_ordered_step(l, ps, b_lists, st_layer, sites, snap.is_some()) {
             // Its FFN halves over the chunk on the device, else each token's as the one-token step runs it.
             let outs = self.ffn_device_chunk_step(l, &mids, b_lists, sites);
             for (t, mid) in mids.into_iter().enumerate() {

@@ -667,7 +667,7 @@ fn the_sites_digest_is_the_same_chunked_and_not() {
     if digest(&plain).is_some() {
         bad.push("a SITES line without the switch".into());
     }
-    for what in ["CHUNKED LAYER STEPS:", "CHUNKED MLA HALVES:"] {
+    for what in ["CHUNKED LAYER STEPS:", "CHUNKED FFN HALVES:"] {
         if !chunked.2.contains(what) || unchunked.2.contains(what) {
             bad.push(format!("`{what}` taken chunked and not unchunked: {:?} / {:?}", chunked.2.lines().find(|l| l.starts_with(what)), unchunked.2.lines().find(|l| l.starts_with(what))));
         }

@@ -313,9 +313,6 @@ pub(crate) fn report_device(name: &str, st: &kanonic_gpu::backend::GpuStats) {
     if st.chunk_calls.get() > 0 {
         eprintln!("CHUNKED LAYER STEPS: {} over {} token-layers", st.chunk_calls.get(), st.chunk_tokens.get());
     }
-    if st.mla_chunk_calls.get() > 0 {
-        eprintln!("CHUNKED MLA HALVES: {} over {} token-layers", st.mla_chunk_calls.get(), st.mla_chunk_tokens.get());
-    }
     if st.ffn_chunk_calls.get() > 0 {
         eprintln!("CHUNKED FFN HALVES: {} over {} token-layers", st.ffn_chunk_calls.get(), st.ffn_chunk_tokens.get());
     }

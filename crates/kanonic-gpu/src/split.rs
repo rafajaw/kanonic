@@ -2,8 +2,8 @@
 //! its own context, residency, expert budget and counters, and a map from a layer to the device that holds it:
 //! contiguous ranges as equal as integers allow (device `c` from layer `c·L/N`), the head on the last device. A call goes
 //! to the device of the layer it names (an explicit `layer`, or a tensor name `model.layers.{l}.…`) and that device
-//! becomes the CURRENT one; the two calls that name no layer follow it: `kda_norm_gate` reads the head outputs the
-//! preceding `kda_heads` left on its device, and `take_mla_chunk` only counts. Every call takes its inputs from the host
+//! becomes the CURRENT one; the call that names no layer follows it: `kda_norm_gate` reads the head outputs the
+//! preceding `kda_heads` left on its device. Every call takes its inputs from the host
 //! and returns its outputs to the host, so an activation crosses devices through the host, as it crosses calls on one
 //! device: no device-to-device copy.
 //!
@@ -178,9 +178,6 @@ impl<D: Device> MatmulBackend for SplitBackend<D> {
         let t = self.cards[0].replay_tile();
         assert!(self.cards.iter().all(|c| c.replay_tile() == t), "the devices replay in different tiles");
         t
-    }
-    fn take_mla_chunk(&self, tokens: usize) -> bool {
-        self.cards[self.current.get()].take_mla_chunk(tokens)
     }
 }
 
