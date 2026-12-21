@@ -1,7 +1,7 @@
 /* check_exact.c: runs k3q_exact.h's K1, K2 and K3 on a vector file written by the Rust machine
  * (crates/kanonic-gpu/tests/exact.rs) and compares every output. Prints per-kernel counts and `EXACT_FAILS: n`.
  * Each K3 record is also run packed (K3P: its codes packed two to a byte, as the checkpoint ships them), and, when
- * emulated, sampled K1 records through the batched kernels K1C and K1D with T = 2 activations, x and −x.
+ * emulated, sampled K1 records through the batched kernels K1C and K1M with T = 2 activations, x and −x.
  * Exit 0 when nothing differs, 1 when something does, 2 when the file is not a vector file.
  *
  * File (little-endian): "K3QXV1\0\0", then records, each a tag byte:
@@ -25,7 +25,6 @@ int32_t emu_to_af1(const int64_t *dots, const int32_t *grids, int n, int32_t *ou
 int64_t emu_mxfp4_row(const int8_t *codes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se, int cols, int32_t *e_acc);
 void emu_k1c_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots);
 void emu_k1_rows(const int16_t *q, const int32_t *x, int rows, int cols, int64_t *dots);
-void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots);
 void emu_k1m_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots);
 int64_t emu_mxfp4_row_dp4a(const uint8_t *bytes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se, int cols,
                            int32_t *e_acc, uint32_t *spread, uint64_t *hits);
@@ -76,13 +75,13 @@ static int32_t i32(void) { int32_t v; take(&v, 4); return v; }
 static int64_t i64(void) { int64_t v; take(&v, 8); return v; }
 static uint64_t u64(void) { uint64_t v; take(&v, 8); return v; }
 
-/* Index 0 K1C; 1-3 K1-K3; 4 K3P; 5 K1M; 6 K3A/K3PDA; 7 K1D; 10 K3PDAM (8, 9: unused). */
+/* Index 0 K1C; 1-3 K1-K3; 4 K3P; 5 K1M; 6 K3A/K3PDA; 10 K3PDAM (7, 8, 9: unused). */
 static long fails[11], checked[11], bound_errors, unpackable;
 #ifdef K3Q_EMULATE
 static long k3pdam_items, k3pdam_launches; /* K3PDAM: checked[10], fails[10] */
 #endif
 
-/* K3Q_EXACT_ONLY=K1C,K1D: run the EMULATED K1-family kernels only for the names listed (a kernel that changed is
+/* K3Q_EXACT_ONLY=K1C,K1M: run the EMULATED K1-family kernels only for the names listed (a kernel that changed is
  * checked without paying for the others). Unset or empty runs all of them. K2 and K3 are always run. */
 #ifdef K3Q_EMULATE
 static int want_kernel(const char *name) {
@@ -92,36 +91,38 @@ static int want_kernel(const char *name) {
 #endif
 
 #ifdef K3Q_EMULATE
-/* The T = 2 vectors above exercise ONE token group. The batched kernels' token tiling (K1C's 4-token groups, K1D's
- * 16-token warps) is invisible there, so a dedicated case runs 64 rows x 128 tokens (the whole K1D tile) with a
- * plain-loop reference: a warp that writes the wrong tokens leaves a range unwritten. */
-static long tiling_checked[2], tiling_failed[2];
+/* The T = 2 vectors above exercise ONE token group. K1C's token tiling (4-token groups, 32-token tiles) is invisible
+ * there, so a dedicated case runs 64 rows x 128 tokens (four of its token tiles) and 64 rows x 65 tokens (a last tile of
+ * one token) with a plain-loop reference: a warp that writes the wrong tokens leaves a range unwritten, and, in the
+ * direct emulation, a store past the T tokens changes an output slot beyond them, each pre-filled (the shim copies the
+ * T tokens back alone, so it cannot see one). */
+static long tiling_checked, tiling_failed;
 static void tiling_check(void) {
-    enum { R = 64, C = 96, T = 128 };
+    enum { R = 64, C = 96, TMAX = 128 };
     static int16_t q[R * C];
-    static int32_t x[T * C];
-    static int64_t got[T * R], want[T * R];
+    static int32_t x[TMAX * C];
+    static int64_t got[TMAX * R], want[TMAX * R];
+    static const int ts[2] = {128, 65};
+    const int64_t fill = 0x5A5A5A5A5A5A5A5A;
+    if (!want_kernel("K1C")) return;
     unsigned s = 12345u;
     for (int i = 0; i < R * C; i++) { s = s * 1664525u + 1013904223u; q[i] = (int16_t)(s >> 16); }
-    for (int i = 0; i < T * C; i++) { s = s * 1664525u + 1013904223u; x[i] = (int32_t)(s % 8388351u) - 4194175; }
-    for (int k = 0; k < T; k++)
+    for (int i = 0; i < TMAX * C; i++) { s = s * 1664525u + 1013904223u; x[i] = (int32_t)(s % 8388351u) - 4194175; }
+    for (int k = 0; k < TMAX; k++)
         for (int r = 0; r < R; r++) {
             long long v = 0;
             for (int c = 0; c < C; c++) v += (long long)q[r * C + c] * (long long)x[k * C + c];
             want[k * R + r] = v;
         }
-    const char *names[2] = {"K1C", "K1D"};
-    for (int w = 0; w < 2; w++) {
-        if (!want_kernel(names[w])) continue;
-        for (int i = 0; i < T * R; i++) got[i] = 0x5A5A5A5A5A5A5A5A;
-        if (w == 0) emu_k1c_dense(q, x, R, C, T, got);
-        else emu_k1d_dense(q, x, R, C, T, got);
-        int bad = 0;
-        for (int i = 0; i < T * R; i++)
-            if (got[i] != want[i]) bad++;
-        tiling_checked[w]++;
-        tiling_failed[w] += bad != 0;
-        if (bad) printf("  tiling %s: %d of %d outputs differ (first at %d)\n", names[w], bad, T * R, 0);
+    for (int n = 0; n < 2; n++) {
+        int T = ts[n], bad = 0;
+        for (int i = 0; i < TMAX * R; i++) got[i] = fill;
+        emu_k1c_dense(q, x, R, C, T, got);
+        for (int i = 0; i < TMAX * R; i++)
+            if (got[i] != (i < T * R ? want[i] : fill)) bad++;
+        tiling_checked++;
+        tiling_failed += bad != 0;
+        if (bad) printf("  tiling K1C at %d tokens: %d of %d output slots differ\n", T, bad, TMAX * R);
     }
 }
 #endif
@@ -290,13 +291,6 @@ int main(int argc, char **argv) {
                     if (d3[0] != want) fail(0, "k1c dot(x)", (long)r, (long long)d3[0], (long long)want);
                     if (d3[1] != -want) fail(0, "k1c dot(-x)", (long)r, (long long)d3[1], -(long long)want);
                     }
-                    int64_t d4[2];
-                    if (want_kernel("K1D")) {
-                    emu_k1d_dense(q, x2, 1, (int)cols, 2, d4);
-                    checked[7]++;
-                    if (d4[0] != want) fail(7, "k1d dot(x)", (long)r, (long long)d4[0], (long long)want);
-                    if (d4[1] != -want) fail(7, "k1d dot(-x)", (long)r, (long long)d4[1], -(long long)want);
-                    }
                     int64_t d5[2];
                     if (want_kernel("K1M")) {
                     emu_k1m_dense(q, x2, 1, (int)cols, 2, d5);
@@ -463,7 +457,6 @@ int main(int argc, char **argv) {
     printf("K3: %ld rows checked, %ld fail\n", checked[3], fails[3]);
     printf("K3P: %ld rows checked, %ld fail, %ld rows not packable (codes outside E2M1)\n", checked[4], fails[4], unpackable);
     printf("K1C: %ld rows checked, %ld fail\n", checked[0], fails[0]);
-    printf("K1D: %ld rows checked, %ld fail\n", checked[7], fails[7]);
 #ifdef K3Q_EMULATE
     printf("K1M: %ld rows checked (T 2, x and -x), %ld fail\n", checked[5], fails[5]);
     k1m_check();
@@ -473,19 +466,16 @@ int main(int argc, char **argv) {
     if (k1_rows_checked) printf("K1 rows (multi-row launches): %ld cases, %ld fail\n", k1_rows_checked, k1_rows_failed);
     fails[1] += k1_rows_failed;
     tiling_check();
-    for (int w = 0; w < 2; w++) {
-        const char *names[2] = {"K1C", "K1D"};
-        if (tiling_checked[w]) printf("%s tiling (64 rows x 128 tokens): %ld fail\n", names[w], tiling_failed[w]);
-    }
-    for (int w = 0; w < 2; w++) fails[0] += tiling_failed[w];
+    if (tiling_checked) printf("K1C tiling (64 rows x 128 and 65 tokens): %ld cases, %ld fail\n", tiling_checked, tiling_failed);
+    fails[0] += tiling_failed;
 #endif
 #ifdef K3Q_EMULATE
     printf("K3A: %ld rows checked (%ld with a spread past 24, %ld with clamp hits), %ld fail\n", checked[6], spread_rows, hit_rows, fails[6]);
     printf("K3PDAM: %ld rows checked (%ld items, a decoy each, in %ld launches), %ld fail\n", checked[10], k3pdam_items, k3pdam_launches, fails[10]);
 #endif
     printf("BOUND_ERRORS: %ld\n", bound_errors);
-    /* EVERY counter counts: fails[0] and [7] are the batched K1 family and the tiling case, and leaving them out
-     * would make the harness print a failing kernel beside "EXACT_FAILS: 0". */
+    /* EVERY counter counts: fails[0] is the batched K1 family and the tiling case, and leaving one out would make the
+     * harness print a failing kernel beside "EXACT_FAILS: 0". */
     long total = fails[0] + fails[1] + fails[2] + fails[3] + fails[4] + fails[5] + fails[6] + fails[7] + fails[8] + fails[9] + fails[10] + bound_errors;
     printf("EXACT_FAILS: %ld\n", total);
     return total ? 1 : 0;

@@ -23,6 +23,6 @@ static inline cudaError_t cudaMemcpy(void *d, const void *s, size_t n, cudaMemcp
 static inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 static inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
 static inline const char *cudaGetErrorString(cudaError_t) { return "host"; }
-// The launch's OWN block size, as the GPU's launch uses it: a kernel written for 256 threads a block (K1C, K1D)
+// The launch's OWN block size, as the GPU's launch uses it: a kernel written for 256 threads a block (K1C)
 // runs at 256 whatever K3Q_EMU_THREADS says, and the shim's block argument is part of the plumbing checked here.
 #define K3Q_LAUNCH(kernel, grid, block, ...) emu_launch_n((grid), (block), [&] { kernel(__VA_ARGS__); })

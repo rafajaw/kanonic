@@ -190,12 +190,12 @@ products by rows (`--gpu-shard N`, and on 3 with each expert's w2 placed whole, 
 **The qualification a card passes before it serves** (`kanonic_gpu::qualify`; `docs/limits.md`), on this tree, has run on
 the host device: the nine vector sets the machine writes are the compiled manifest's, and so are the nine files the tree
 holds (`k3q/gpu-test-vectors/`); all nine run through the device's methods with 26,588 buffer readbacks compared, the 50
-kernel counts a host device can reach are the pinned ones (a card's 53 include the three batched dense kernels; every
+kernel counts a host device can reach are the pinned ones (a card's 52 include the two batched dense kernels; every
 multi-block AF1 store is checked as K2M's three launches, as K2F's one and in K2FR's rows form, the router as K13M and
 as K13F, the expert dot's two-plane form against K3A, the experts routed from the router's ids on the device, the MLA
 cache's stores and the cache row's against the machine's, the MLA gate against the machine's, the KDA recurrence as K6
 and as K6P against the machine's, the state tree's leaves (BLAKE3) against the tree's), and an admitted device holds no
-buffer of it (its buffers peak at 8.6 MB). That checks the corpus, the runner and the open path, not a kernel. On cards,
+buffer of it (its buffers peak at 13.8 MB). That checks the corpus, the runner and the open path, not a kernel. On cards,
 this qualification passed on an H100 (47,959 buffer readbacks, in 1.9 s), and earlier versions of it on two NVIDIA A40s
 and an H200.
 

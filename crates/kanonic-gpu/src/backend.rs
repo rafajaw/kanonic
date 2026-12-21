@@ -98,31 +98,36 @@ fn span(name: &'static str) -> kanonic_machine::timing::Span {
 /// The batched dense kernels: K1 over several activations in one launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dense {
-    /// K1's shape with an accumulator a token, the weights read once: 2..=[`K1M_MAX`] activations.
+    /// K1's shape with an accumulator a token, the weights read once a launch: 2..=[`K1M_MAX`] activations a launch.
     K1M,
     /// 32 rows x 32 tokens a block, staged in shared memory.
     K1C,
-    /// 32 rows a block, the whole chunk (up to 128 tokens) in it.
-    K1D,
 }
 
 /// The most activations one K1M launch takes (`K3Q_K1M_MAX` in the kernels).
 pub(crate) const K1M_MAX: usize = 16;
 
-/// Which batched dense kernel a chunk of `t` activations takes, and the most tokens one launch covers. `None` means
-/// the per-token K1 (one activation). K1M reads the weights once for 2–15 activations where K1 a token reads them once
-/// each. K1C and K1D's boundaries were measured on an A100-SXM4-80GB: K1C is ahead from 32 (2.3×) and 0.6× at 8; K1D
-/// is ahead from 64 (2.3×, 3.3× at 128) and K1C is better at 32; K1D's tile is 128 tokens.
+/// The most activations one call takes on K1M (in launches of at most [`K1M_MAX`]); K1C from the next.
+const K1M_UP_TO: usize = 63;
+
+/// Which batched dense kernel a chunk of `t` activations takes, and the most activations one call covers. `None` means
+/// the per-token K1 (one activation). Measured on an H100 NVL, a KDA layer's dense products weighted by their count, two
+/// runs each: K1M fastest from 2 to 48 activations in both runs, K1C at 96 and 128 in both, the two split at 64 (one
+/// run each); 49 to 63 not measured.
 pub(crate) fn dense_batch(t: usize) -> Option<(Dense, usize)> {
     if t < 2 {
         None
-    } else if t < 16 {
-        Some((Dense::K1M, K1M_MAX))
-    } else if t < 48 {
-        Some((Dense::K1C, 128))
+    } else if t <= K1M_UP_TO {
+        Some((Dense::K1M, K1M_UP_TO))
     } else {
-        Some((Dense::K1D, 128))
+        Some((Dense::K1C, 128))
     }
+}
+
+/// K1M's launches over `t` activations, `(first activation, count)`: pieces of [`K1M_MAX`] from the first, the last
+/// piece the rest. A last piece of ONE activation is K1's (K1M takes two or more).
+pub(crate) fn k1m_pieces(t: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..t).step_by(K1M_MAX).map(move |b| (b, (t - b).min(K1M_MAX)))
 }
 
 /// A per-vector argument of a batched kernel: vector v's at `base + v·stride` (bytes). A chunk's rows,
@@ -216,8 +221,8 @@ pub trait Device {
     fn f64_cm_to_dots(&self, _c: Buf, _t: usize, _m: usize, _dots: Buf, _rows: usize, _r0: usize) {
         unreachable!("this device has no FP64 conversion")
     }
-    /// K1 over `t` activations in one launch (`x` is `[t][cols]`, `dots` is `[t][rows]`): each dot exactly `k1`'s.
-    /// `None` when the device has no batch kernel (the caller then runs `k1` a token at a time).
+    /// K1 over `t` activations in one launch or more (`x` is `[t][cols]`, `dots` is `[t][rows]`): each dot exactly
+    /// `k1`'s. `None` when the device has no batch kernel (the caller then runs `k1` a token at a time).
     fn k1_many(&self, _q: Buf, _x: Buf, _rows: usize, _cols: usize, _t: usize, _dots: Buf) -> Option<()> {
         None
     }
@@ -1186,7 +1191,6 @@ pub struct CudaDevice {
     cu: Cuda,
     k1: *mut c_void,
     k1c: *mut c_void,
-    k1d: *mut c_void,
     k1m: *mut c_void,
     k5: *mut c_void,
     k6: *mut c_void,
@@ -1273,7 +1277,7 @@ impl CudaDevice {
         let cu = Cuda::open_with(opts)?;
         let m = cu.module(ptx)?;
         let k1 = cu.function(m, "k3q_k1_dense")?;
-        let (k1c, k1d, k1m) = (cu.function(m, "k3q_k1c_dense")?, cu.function(m, "k3q_k1d_dense")?, cu.function(m, "k3q_k1m_dense")?);
+        let (k1c, k1m) = (cu.function(m, "k3q_k1c_dense")?, cu.function(m, "k3q_k1m_dense")?);
         let k3a = cu.function(m, "k3q_k3a_mxfp4")?;
         let (conv16, conv32) = (cu.function(m, "k3q_i16_to_f64")?, cu.function(m, "k3q_i32_to_f64_cm")?);
         let convd = cu.function(m, "k3q_f64_cm_to_dots")?;
@@ -1318,7 +1322,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k1m, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, kb3, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1m, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, kb3, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1377,19 +1381,32 @@ impl Device for CudaDevice {
         let (mut cb, mut tt, mut mm, mut d, mut rr, mut r) = (c, t as i32, m as i32, dots, rows as i32, r0 as i32);
         ok(self.cu.launch(self.convd, 4096, 256, &mut [arg(&mut cb), arg(&mut tt), arg(&mut mm), arg(&mut d), arg(&mut rr), arg(&mut r)]));
     }
-    /// The batched kernel [`dense_batch`] names for `t` activations: K1M, K1C or K1D.
+    /// The batched kernel [`dense_batch`] names for `t` activations: K1M in the launches [`k1m_pieces`] lists (a piece
+    /// of one activation by K1), or K1C in one launch.
     fn k1_many(&self, q: Buf, x: Buf, rows: usize, cols: usize, t: usize, dots: Buf) -> Option<()> {
-        let (mut q, mut x, mut d) = (q, x, dots);
-        let (mut r, mut c, mut n) = (rows as i32, cols as i32, t as i32);
         let (kernel, _) = dense_batch(t)?;
-        let (f, grid) = match kernel {
-            Dense::K1M if t > K1M_MAX => return None,
-            // A warp a row, as K1.
-            Dense::K1M => (self.k1m, rows.div_ceil(THREADS as usize / 32) as u32),
-            Dense::K1D => (self.k1d, rows.div_ceil(32) as u32),
-            Dense::K1C => (self.k1c, (rows.div_ceil(32) * t.div_ceil(32)) as u32),
-        };
-        ok(self.cu.launch(f, grid, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut n), arg(&mut d)]));
+        match kernel {
+            Dense::K1M => {
+                for (base, n) in k1m_pieces(t) {
+                    let (xb, db) = (x + (4 * cols * base) as Buf, dots + (8 * rows * base) as Buf);
+                    if n == 1 {
+                        self.k1(q, xb, rows, cols, db);
+                        continue;
+                    }
+                    let (mut q, mut x, mut d) = (q, xb, db);
+                    let (mut r, mut c, mut n) = (rows as i32, cols as i32, n as i32);
+                    // A warp a row, as K1.
+                    let grid = rows.div_ceil(THREADS as usize / 32) as u32;
+                    ok(self.cu.launch(self.k1m, grid, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut n), arg(&mut d)]));
+                }
+            }
+            Dense::K1C => {
+                let (mut q, mut x, mut d) = (q, x, dots);
+                let (mut r, mut c, mut n) = (rows as i32, cols as i32, t as i32);
+                let grid = (rows.div_ceil(32) * t.div_ceil(32)) as u32;
+                ok(self.cu.launch(self.k1c, grid, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut n), arg(&mut d)]));
+            }
+        }
         Some(())
     }
     fn k3a(&self, codes: Buf, w_se: Buf, ahat: Buf, x_se: Buf, rows: usize, cols: usize, dots: Buf, e_acc: Buf, spread: Buf, hits: Buf) {
@@ -5831,10 +5848,8 @@ impl<D: Device> MatmulBackend for GpuBackend<D> {
         Some(out)
     }
 
-    /// A chunk of BF16 products on the batched kernels. `None` below 16 activations: the measured crossovers
-    /// (A100-SXM4-80GB) put K1C ahead from 32 (2.3×) and K1D from 64 (2.3×, 3.3× at 128), while at 8 both
-    /// are 0.5–0.7× of per-token K1. K1D takes at most 128 tokens a launch; a longer chunk is tiled, and a tail under
-    /// 16 falls back to `bf16`.
+    /// A chunk of BF16 products on the batched kernels ([`dense_batch`]: K1M from 2 activations, K1C from 64, at most
+    /// 128 a call; a longer chunk is tiled), and a tail of one activation by `bf16`.
     fn bf16_many(&self, name: &str, w: &Int16Tensor, xs: &[Af1]) -> Option<Vec<RawRows>> {
         // A sharded backend keeps no whole matrix on one card: its chunks run a token at a time (each product sharded).
         if !self.shards.is_empty() {
@@ -6894,22 +6909,40 @@ mod fp64_tile_tests {
 mod dense_batch_tests {
     use super::dense_batch;
 
-    /// The boundaries: one activation K1; 2–15 K1M (its launch takes up to 16); 16 K1C (K1 a token wins below it on an
-    /// A100), 48 (K1D wins above), and K1D's 128-token tile.
+    /// The boundaries, measured on an H100 NVL: one activation K1; 2–63 K1M (in launches of at most 16); 64 and up
+    /// K1C, at most 128 a call.
     #[test]
     fn the_dense_batch_policy_is_the_measured_crossover() {
-        use super::{Dense, K1M_MAX};
+        use super::Dense;
         assert_eq!(dense_batch(0), None);
         assert_eq!(dense_batch(1), None);
-        assert_eq!(dense_batch(2), Some((Dense::K1M, K1M_MAX)));
-        assert_eq!(dense_batch(8), Some((Dense::K1M, K1M_MAX)));
-        assert_eq!(dense_batch(15), Some((Dense::K1M, K1M_MAX)));
-        assert_eq!(dense_batch(16), Some((Dense::K1C, 128)));
-        assert_eq!(dense_batch(32), Some((Dense::K1C, 128)));
-        assert_eq!(dense_batch(47), Some((Dense::K1C, 128)));
-        assert_eq!(dense_batch(48), Some((Dense::K1D, 128)));
-        assert_eq!(dense_batch(128), Some((Dense::K1D, 128)));
-        assert_eq!(dense_batch(2048), Some((Dense::K1D, 128)));
+        for t in [2usize, 8, 15, 16, 17, 33, 48, 63] {
+            assert_eq!(dense_batch(t), Some((Dense::K1M, 63)), "{t} activations");
+        }
+        for t in [64usize, 96, 128, 2048] {
+            assert_eq!(dense_batch(t), Some((Dense::K1C, 128)), "{t} activations");
+        }
+    }
+
+    /// K1M's launches cover every activation once, in order, each at most 16; only the last may be shorter, and a
+    /// piece of one activation (K1's) only as the last.
+    #[test]
+    fn k1m_pieces_cover_every_activation_once() {
+        use super::{k1m_pieces, K1M_MAX};
+        assert_eq!(k1m_pieces(17).collect::<Vec<_>>(), vec![(0, 16), (16, 1)]);
+        assert_eq!(k1m_pieces(33).collect::<Vec<_>>(), vec![(0, 16), (16, 16), (32, 1)]);
+        assert_eq!(k1m_pieces(63).collect::<Vec<_>>(), vec![(0, 16), (16, 16), (32, 16), (48, 15)]);
+        for t in 2..=63usize {
+            let p: Vec<(usize, usize)> = k1m_pieces(t).collect();
+            let mut next = 0;
+            for (i, &(b, n)) in p.iter().enumerate() {
+                assert_eq!(b, next, "{t}: piece {i} starts at {b}, not {next}");
+                assert!(n >= 1 && n <= K1M_MAX, "{t}: piece {i} has {n}");
+                assert!(n == K1M_MAX || i + 1 == p.len(), "{t}: a short piece {i} before the last");
+                next = b + n;
+            }
+            assert_eq!(next, t, "{t}: the pieces end at {next}");
+        }
     }
 }
 

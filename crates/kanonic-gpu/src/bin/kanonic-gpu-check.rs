@@ -1,6 +1,6 @@
 //! The kernels of `c/k3q_kernels.cu` on the GPU against the exact-arithmetic vector file,
 //! and with `--bench` the bandwidth and launch-overhead timings: K1's, the read ceiling and K3PDA's, and the dense sweep:
-//! per token, K1 a launch a token against K1M, K1C and K1D at 18 lengths from 1 to 128 (each side of every boundary) on
+//! per token, K1 a launch a token against K1M and K1C at 18 lengths from 1 to 128 (each side of every boundary) on
 //! three shapes, their dots compared (a "DENSE" line a shape and T). The exact set's K2 and K3 records are
 //! the qualification's (`--qualify`: K2M, K3A, K3PDA, K3PDAM), not this mode's.
 //!
@@ -240,7 +240,7 @@ fn main() {
     let m = cu.module(&ptx).unwrap_or_else(|e| die(e));
     let f = |n: &str| cu.function(m, n).unwrap_or_else(|e| die(e));
     let (k1, k2b, noop) = (f("k3q_k1_dense"), f("k3q_k2b_to_af1"), f("k3q_noop"));
-    let (k1c, k1d) = (f("k3q_k1c_dense"), f("k3q_k1d_dense"));
+    let k1c = f("k3q_k1c_dense");
 
     // Index 1 K1 (the others unused).
     let (mut checked, mut fails) = ([0u64; 6], [0u64; 6]);
@@ -515,14 +515,14 @@ fn main() {
         // The dense sweep: per token, K1 a launch a token against each batched kernel over the same T activations, on
         // three shapes of the model's dense products (q, k, v, g: 12,288 x 7,168; 7,168 x 6,144; the router's 896 x
         // 7,168), the best of 5 a kernel. K1M runs in launches of at most 16 activations (K1 for a last single one),
-        // K1C and K1D in one launch. Every batched kernel's dots are compared with K1's, token by token.
+        // K1C in one launch. Every batched kernel's dots are compared with K1's, token by token.
         let k1m = f("k3q_k1m_dense");
         for &(brows, bcols) in &[(12288usize, 7168usize), (7168, 6144), (896, 7168)] {
             let bq: Vec<i16> = (0..brows * bcols).map(|_| rnd() as i16).collect();
             let mut bqd = cu.upload(&bq).unwrap_or_else(|e| die(e));
             let (mut br, mut bc) = (brows as i32, bcols as i32);
             let k1_grid = brows.div_ceil(K3_ROWS) as u32;
-            for &tk in &[1usize, 2, 3, 4, 6, 8, 12, 15, 16, 17, 24, 32, 33, 47, 48, 64, 96, 128] {
+            for &tk in &[1usize, 2, 3, 4, 6, 8, 12, 15, 16, 17, 24, 32, 33, 63, 64, 65, 96, 128] {
                 let xs: Vec<i32> = (0..tk * bcols).map(|_| (rnd() % 8_388_351) as i32 - 4_194_175).collect();
                 let xsd = cu.upload(&xs).unwrap_or_else(|e| die(e));
                 let o1 = cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e));
@@ -540,11 +540,7 @@ fn main() {
                 let want: Vec<i64> = cu.download(o1, tk * brows).unwrap_or_else(|e| die(e));
                 // Each batched kernel writes its own zeroed buffer: one that wrote nothing differs from K1's dots, never
                 // passes on another kernel's output.
-                let (obm, obc, obd) = (
-                    cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e)),
-                    cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e)),
-                    cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e)),
-                );
+                let (obm, obc) = (cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e)), cu.zeros(8 * tk * brows).unwrap_or_else(|e| die(e)));
                 let mut mism = 0u64;
                 let mut cmp_out = |name: &str, ob: DevPtr| {
                     let got: Vec<i64> = cu.download(ob, tk * brows).unwrap_or_else(|e| die(e));
@@ -579,19 +575,15 @@ fn main() {
                 } else {
                     row += " K1M -";
                 }
-                let (mut xsd_m, mut obc_m, mut obd_m, mut t32) = (xsd, obc, obd, tk as i32);
+                let (mut xsd_m, mut obc_m, mut t32) = (xsd, obc, tk as i32);
                 let ms_c = best5(&mut || cu.launch(k1c, k1c_grid(brows, tk), THREADS, &mut [arg(&mut bqd), arg(&mut xsd_m), arg(&mut br), arg(&mut bc), arg(&mut t32), arg(&mut obc_m)]));
                 cmp_out("K1C", obc);
-                let ms_d = best5(&mut || cu.launch(k1d, brows.div_ceil(32) as u32, THREADS, &mut [arg(&mut bqd), arg(&mut xsd_m), arg(&mut br), arg(&mut bc), arg(&mut t32), arg(&mut obd_m)]));
-                cmp_out("K1D", obd);
-                for (name, ms) in [("K1C", ms_c), ("K1D", ms_d)] {
-                    if ms < fastest.1 {
-                        fastest = (name, ms);
-                    }
+                if ms_c < fastest.1 {
+                    fastest = ("K1C", ms_c);
                 }
                 total += mism;
-                println!("{row} K1C {:.4} K1D {:.4}; fastest {}; dots differing {mism}", ms_c / tk as f64, ms_d / tk as f64, fastest.0);
-                for p in [xsd, o1, obm, obc, obd] {
+                println!("{row} K1C {:.4}; fastest {}; dots differing {mism}", ms_c / tk as f64, fastest.0);
+                for p in [xsd, o1, obm, obc] {
                     run(cu.free(p));
                 }
             }

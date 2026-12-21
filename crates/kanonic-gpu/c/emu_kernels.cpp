@@ -358,12 +358,6 @@ extern "C" void emu_k1m_dense(const int16_t *q, const int32_t *x, int rows, int 
                  [&] { k3q_k1m_dense(q, x, rows, cols, T, (long long *)dots); });
 }
 
-// K1D: the whole chunk (up to 128 tokens) in the block, 16 accumulators a thread.
-extern "C" void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
-    unsigned grid = (unsigned)((rows + K3Q_K1D_R - 1) / K3Q_K1D_R);
-    emu_launch_n(grid, 256, [&] { k3q_k1d_dense(q, x, rows, cols, T, (long long *)dots); });
-}
-
 // K5: one expert's MoE middle, run as a TWO-expert launch (the record in both slots), so the kernel's
 // per-expert offsets are exercised; slot 1's results are returned, and any difference between the slots is an error.
 extern "C" void emu_moe_middle(const int64_t *gd, const int32_t *gg, const int64_t *ud, const int32_t *ug, int n,

@@ -61,11 +61,10 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 53] = [
+pub const PINS: [(&str, &str, u64); 52] = [
     ("exact", "K1", 14_664),
-    ("exact", "K1C", 469_248),
-    ("exact", "K1D", 938_496),
-    ("exact", "K1M", 1_745_016),
+    ("exact", "K1C", 2_815_488),
+    ("exact", "K1M", 3_636_672),
     ("exact", "K2M", 1_748),
     ("exact", "K2F", 1_748),
     ("exact", "K2FR", 1_748),
@@ -119,7 +118,7 @@ pub const PINS: [(&str, &str, u64); 53] = [
 
 /// The kernels of [`PINS`] only a device with a batched dense kernel runs (its `k1_many` answers): a card. The host
 /// device has none, so it compares nothing under these names and is never admitted on [`PINS`].
-pub const BATCHED_DENSE: [&str; 3] = ["K1C", "K1D", "K1M"];
+pub const BATCHED_DENSE: [&str; 2] = ["K1C", "K1M"];
 
 /// The corpus, authenticated: each set's bytes, in the manifest's order.
 pub struct Corpus {
@@ -295,9 +294,10 @@ impl<D: Device> Run<'_, D> {
     }
 }
 
-/// K1 on one record: the rows' dots; then the same rows over a chunk of activations, at every chunk length K1M takes
-/// (2 to 15: each length is its own instance of the kernel) and at one length each of K1C (32) and K1D (64), where the
-/// device has one. Activation j is x times (j + 1)(−1)^j, so every activation differs from every other and each slot's
+/// K1 on one record: the rows' dots; then the same rows over a chunk of activations, where the device has a batched
+/// kernel: K1M at 2 to 16 (each length is its own instance of the kernel) and at 17, 33 and 63 (its launches in
+/// pieces of 16: a second piece's offset, a last piece of one activation by K1, a last piece of 15), and K1C at 64
+/// and 128. Activation j is x times (j + 1)(−1)^j, so every activation differs from every other and each slot's
 /// dot is the record's times that factor, exactly: a kernel that writes a token's dot into another token's slot differs.
 fn k1_record<D: Device>(r: &Run<D>, i: usize, v: &K1) -> Result<(), String> {
     if let Some(row) = (0..v.rows).find(|&row| v.e_rows[row] + v.x_e != v.grids[row]) {
@@ -308,7 +308,7 @@ fn k1_record<D: Device>(r: &Run<D>, i: usize, v: &K1) -> Result<(), String> {
     r.dev.sync();
     r.same("K1", i, "dot", &r.get::<i64>(d, v.rows), &v.dots)?;
     r.compared("K1", v.rows as u64);
-    let lengths = (2..=15usize).map(|t| (t, Dense::K1M, "K1M")).chain([(32, Dense::K1C, "K1C"), (64, Dense::K1D, "K1D")]);
+    let lengths = (2..=16usize).chain([17, 33, 63]).map(|t| (t, Dense::K1M, "K1M")).chain([(64, Dense::K1C, "K1C"), (128, Dense::K1C, "K1C")]);
     let factor = |j: usize| -> i64 { if j % 2 == 0 { j as i64 + 1 } else { -(j as i64 + 1) } };
     for (t, dense, kernel) in lengths {
         if dense_batch(t).map(|(k, _)| k) != Some(dense) {

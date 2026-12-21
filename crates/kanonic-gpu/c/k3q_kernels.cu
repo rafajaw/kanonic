@@ -70,7 +70,7 @@ extern "C" __global__ void k3q_k1_dense(const int16_t *q, const int32_t *x, int 
 
 // K1M: K1 over T activations (2..K3Q_K1M_MAX) in ONE launch, in K1's shape (a warp a row, blockDim.x / 32 rows a
 // block), each lane holding T accumulators, so a row's weights are read once for the T activations instead of once
-// each. x is [T][cols] i32, dots [T][rows] i64 (K1C's and K1D's layout). The 16-byte loads need the row, x and every
+// each. x is [T][cols] i32, dots [T][rows] i64 (K1C's layout). The 16-byte loads need the row, x and every
 // activation row aligned (cols % 4 == 0); otherwise the scalar path. T is a template constant so the accumulators stay
 // in registers; the kernel switches on T, the same for the whole grid. Exact for K1's reason: integer sums only.
 #define K3Q_K1M_MAX 16
@@ -1434,62 +1434,17 @@ extern "C" __global__ void k3q_k1c_dense(const int16_t *q, const int32_t *x, int
         }
         __syncthreads();
     }
-    int rr = r0 + r;
-    long long *out = dots + (size_t)(k0 + 4 * tg) * (size_t)rows + (size_t)rr;
-    if (rr < rows) {
-        int kk = k0 + 4 * tg;
-        if (kk + 0 < T) out[0 * (size_t)rows] = a0;
+    // `out` is formed only for a row and a token this thread stores: past them it would point beyond the buffer.
+    int rr = r0 + r, kk = k0 + 4 * tg;
+    if (rr < rows && kk < T) {
+        long long *out = dots + (size_t)kk * (size_t)rows + (size_t)rr;
+        out[0] = a0;
         if (kk + 1 < T) out[1 * (size_t)rows] = a1;
         if (kk + 2 < T) out[2 * (size_t)rows] = a2;
         if (kk + 3 < T) out[3 * (size_t)rows] = a3;
     }
 }
 
-
-// K1D: K1C with the WHOLE token chunk inside the block. One block owns 32 rows and up to 128 tokens (8 warps, 16
-// tokens a warp, 16 i64 accumulators a thread in registers), so the weight tile is read ONCE per chunk instead of
-// ceil(T/32) times — K1C's measured limit at T = 128 (1.83 TMAC/s, 19 % of INT32 peak, 114 GB/s). Warp w handles
-// tokens 16w..16w+15; a warp whose first token is past T skips its MAC loop uniformly (no divergence, the barriers
-// stay). The activation tile is shared by every block and small enough to stay in L2.
-#define K3Q_K1D_R 32
-#define K3Q_K1D_T 128
-#define K3Q_K1D_C 32
-extern "C" __global__ void k3q_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, long long *dots) {
-    __shared__ int16_t w_s[K3Q_K1D_R][K3Q_K1D_C + 1];
-    __shared__ int32_t x_s[K3Q_K1D_T][K3Q_K1D_C + 1];
-    int r0 = (int)blockIdx.x * K3Q_K1D_R;
-    int tid = threadIdx.x;
-    int r = tid & (K3Q_K1D_R - 1), warp = tid / K3Q_K1D_R;   // warp 0..7; this thread's row and token group
-    int t0 = 16 * warp;
-    int active = t0 < T;
-    long long a[16];
-    for (int j = 0; j < 16; j++) a[j] = 0;
-    for (int c0 = 0; c0 < cols; c0 += K3Q_K1D_C) {
-        for (int e = tid; e < K3Q_K1D_R * K3Q_K1D_C; e += blockDim.x) {
-            int i = e / K3Q_K1D_C, c = e - i * K3Q_K1D_C;
-            int rr = r0 + i, cc = c0 + c;
-            w_s[i][c] = (rr < rows && cc < cols) ? q[(size_t)rr * (size_t)cols + (size_t)cc] : (int16_t)0;
-        }
-        for (int e = tid; e < K3Q_K1D_T * K3Q_K1D_C; e += blockDim.x) {
-            int j = e / K3Q_K1D_C, c = e - j * K3Q_K1D_C;
-            int kk = j, cc = c0 + c;
-            x_s[j][c] = (kk < T && cc < cols) ? x[(size_t)kk * (size_t)cols + (size_t)cc] : 0;
-        }
-        __syncthreads();
-        if (active) {
-                    for (int c = 0; c < K3Q_K1D_C; c++) {
-                long long w = (long long)w_s[r][c];
-                            for (int j = 0; j < 16; j++) a[j] += w * (long long)x_s[t0 + j][c];
-            }
-        }
-        __syncthreads();
-    }
-    int rr = r0 + r;
-    if (rr < rows) {
-            for (int j = 0; j < 16; j++)
-            if (t0 + j < T) dots[(size_t)(t0 + j) * (size_t)rows + (size_t)rr] = a[j];
-    }
-}
 
 // ---- K9: the KDA prep, from the projections to K6's and K8's inputs ----------------------------------
 

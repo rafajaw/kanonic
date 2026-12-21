@@ -598,21 +598,6 @@ extern "C" void emu_k1m_dense(const int16_t *q, const int32_t *x, int rows, int 
     for (void *p : all) CK(cudaFree(p));
 }
 
-extern "C" void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
-    int16_t *dq = up(q, (size_t)rows * cols);
-    int32_t *dx = up(x, (size_t)T * cols);
-    long long *dd = up<long long>(nullptr, (size_t)T * rows);
-    unsigned grid = (unsigned)((rows + K3Q_K1D_R - 1) / K3Q_K1D_R);
-    K3Q_LAUNCH(k3q_k1d_dense, grid, 256, dq, dx, rows, cols, T, dd);
-    sync_check();
-    down((long long *)dots, dd, (size_t)T * rows);
-    void *all[] = {dq, dx, dd};
-    for (void *p : all) CK(cudaFree(p));
-}
-
-
-
-
 extern "C" int64_t emu_mxfp4_row_dp4a(const uint8_t *bytes, const int16_t *w_se, const int32_t *ahat, const int16_t *x_se,
                                       int cols, int32_t *e_acc, uint32_t *spread, uint64_t *hits) {
     size_t nb = (size_t)cols / 32, nw = (size_t)cols / 4;
