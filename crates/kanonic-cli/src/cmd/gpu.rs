@@ -267,6 +267,11 @@ pub struct Device {
 }
 
 impl Device {
+    /// The first device's name and counters: the one device, or the home card of a row split.
+    pub(crate) fn home(&self) -> (String, std::rc::Rc<kanonic_gpu::backend::GpuStats>) {
+        self.devices[0].clone()
+    }
+
     /// What each device ran ([`report_device`]), in device order.
     pub fn report(&self) {
         for (name, stats) in &self.devices {

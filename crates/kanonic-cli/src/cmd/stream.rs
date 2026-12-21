@@ -144,25 +144,11 @@ fn norm_peak(x: &[i64], g_q: &[i16], g_e: i32) -> (f64, usize) {
 }
 
 /// `--gpu <ptx>` runs the model's products on a card (its test vectors checked first), `--gpu host` on the host device
-/// that checks the backend's bookkeeping; none: the CPU. Returns the device's name and its counters.
-fn open_gpu(a: &BTreeMap<String, String>, model: &mut Model) -> Option<(String, std::rc::Rc<kanonic_gpu::backend::GpuStats>)> {
-    if a.get("gpu").map(String::as_str) == Some("host") {
-        let b = kanonic_gpu::backend::GpuBackend::build(super::gpu::host_device(), super::gpu::gpu_options(a, "kanonic-tools stream"));
-        let (name, stats) = (b.device_name(), b.stats());
-        model.set_backend(Box::new(b));
-        Some((name, stats))
-    } else if let Some(ptx) = a.get("gpu") {
-        let dev = super::gpu::open_card(a, ptx).unwrap_or_else(|e| {
-            eprintln!("kanonic-tools stream: --gpu: {e}");
-            std::process::exit(3)
-        });
-        let b = kanonic_gpu::backend::GpuBackend::build(dev, super::gpu::gpu_options(a, "kanonic-tools stream"));
-        let (name, stats) = (b.device_name(), b.stats());
-        model.set_backend(Box::new(b));
-        Some((name, stats))
-    } else {
-        None
-    }
+/// that checks the backend's bookkeeping; none: the CPU. `--gpu-shard N` splits the products by rows over N of them,
+/// and `--gpu-w2-placed LIST` places w2 whole, as for `claim` ([`super::gpu::install_device`]). Returns the device's
+/// name and its counters (the home card's on a row split).
+fn open_gpu(a: &BTreeMap<String, String>, model: &mut Model, cmd: &str) -> Option<(String, std::rc::Rc<kanonic_gpu::backend::GpuStats>)> {
+    super::gpu::install_device(a, model, &format!("kanonic-tools stream {cmd}")).map(|d| d.home())
 }
 
 /// A `--name value` that must parse as a finite number, else refused by name (exit 2).
@@ -191,8 +177,8 @@ pub fn main() {
     // Each subcommand refuses a flag it does not read (an unknown subcommand is refused below, by its own name).
     let known: Option<&[&str]> = match cmd.as_str() {
         "embed" => Some(&["model", "n", "state-out", "tokens"]),
-        "layer" => Some(&["capture", "chunk", "model", "gpu", "gpu-test-vectors", "layer", "preload", "routing-out", "state-in", "state-out", "stats", "warmup"]),
-        "head" => Some(&["chunk", "model", "gpu", "gpu-test-vectors", "logits-out", "out", "state-in", "temp", "tokens", "top-p", "warmup"]),
+        "layer" => Some(&["capture", "chunk", "model", "gpu", "gpu-shard", "gpu-test-vectors", "gpu-w2-placed", "layer", "preload", "routing-out", "state-in", "state-out", "stats", "warmup"]),
+        "head" => Some(&["chunk", "model", "gpu", "gpu-shard", "gpu-test-vectors", "gpu-w2-placed", "logits-out", "out", "state-in", "temp", "tokens", "top-p", "warmup"]),
         _ => None,
     };
     if let Some(known) = known {
@@ -209,6 +195,12 @@ pub fn main() {
     let chunk: usize = crate::get_flag_with(&a, &format!("kanonic-tools stream {cmd}"), "chunk", "a positive integer", |&n: &usize| n >= 1).unwrap_or(1);
     if cmd == "layer" && chunk > 1 && a.get("capture").map(String::as_str) != Some("0") {
         eprintln!("kanonic-tools stream layer: --chunk {chunk} needs --capture 0 (a capture declines every chunked step)");
+        std::process::exit(2);
+    }
+    // `--gpu-shard N` likewise: a capture declines the device's layer step, and the step it falls back to makes each
+    // selected expert resident whole on the first card, so the run would time neither the split nor its memory.
+    if cmd == "layer" && a.contains_key("gpu-shard") && a.get("capture").map(String::as_str) != Some("0") {
+        eprintln!("kanonic-tools stream layer: --gpu-shard needs --capture 0 (a capture declines the split's layer step)");
         std::process::exit(2);
     }
     let t0 = std::time::Instant::now();
@@ -230,7 +222,7 @@ pub fn main() {
             let mut model = load(&a, BTreeSet::from([l]), false);
             // `--gpu <ptx>` runs every matmul on the GPU, `--gpu host` on the host device that checks
             // the backend's bookkeeping. The run then says how many products the device served.
-            let gpu = open_gpu(&a, &mut model);
+            let gpu = open_gpu(&a, &mut model, "layer");
             // The per-token capture below reads B1, B3 and B4 only, so it skips the state boundaries (a KDA
             // layer's whole state, twice a token), which no decode pays.
             model.bnd_state.set(false);
@@ -345,6 +337,8 @@ pub fn main() {
                     "chunk_calls": st.chunk_calls.get(), "chunk_tokens": st.chunk_tokens.get(), "grouped_pairs": st.grouped_pairs.get(),
                     "mla_chunk_calls": st.mla_chunk_calls.get(), "mla_chunk_tokens": st.mla_chunk_tokens.get(),
                     "ffn_chunk_calls": st.ffn_chunk_calls.get(), "ffn_chunk_tokens": st.ffn_chunk_tokens.get(),
+                    "shard_products": st.shard_products.get(), "shard_expert_batches": st.shard_expert_batches.get(),
+                    "w2_placed_slots": st.w2_placed_slots.get(), "w2_second_slots": st.w2_second_slots.get(),
                     "ktime": ktime_rows(st, s.ps.len())})
             });
             // Opt-in phase timing (`--section-times 1`, `kanonic_machine::timing`): empty unless enabled.
@@ -408,7 +402,7 @@ pub fn main() {
             let toks = tokens_of(tokens_p);
             let s = read_state(Path::new(state_p));
             let mut model = load(&a, BTreeSet::new(), true);
-            let gpu = open_gpu(&a, &mut model);
+            let gpu = open_gpu(&a, &mut model, "head");
             let model = model;
             let mut sites = Sites::new();
             let n = s.ps.len();
@@ -501,9 +495,10 @@ pub fn main() {
                     "GPU {name}: {} dense products served, {} declined; {} tensors, {} bytes uploaded; {} FP64 DGEMMs",
                     st.dense_calls.get(), st.declined.get(), st.tensors_uploaded.get(), st.bytes_uploaded.get(), st.fp64_dgemms.get()
                 );
+                super::gpu::report_levers(st);
                 serde_json::json!({"device": name, "dense_calls": st.dense_calls.get(), "declined": st.declined.get(),
                     "tensors_uploaded": st.tensors_uploaded.get(), "bytes_uploaded": st.bytes_uploaded.get(),
-                    "fp64_dgemms": st.fp64_dgemms.get(), "ktime": ktime_rows(st, n)})
+                    "fp64_dgemms": st.fp64_dgemms.get(), "shard_products": st.shard_products.get(), "ktime": ktime_rows(st, n)})
             });
             let timing = kanonic_machine::timing::take();
             for (name, tt) in &timing {

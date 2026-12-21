@@ -102,11 +102,11 @@ fn every_protocol_command_refuses_a_flag_it_does_not_read() {
     assert_eq!(code, 2, "stream embed --gpu: exit 2, stderr: {err}");
     assert!(err.contains("kanonic-tools stream embed: unknown flag --gpu"), "{err}");
     // Every flag `stream layer` does read passes the refusal: with all of them given but one required flag, what
-    // stops it is that flag's absence, by name, never an unknown flag. Two runs, so each of the eleven is given once (the
-    // twelfth, `--gpu-test-vectors`, goes with a PTX: its own test, below).
+    // stops it is that flag's absence, by name, never an unknown flag. Two runs, so each of the thirteen is given once
+    // (the fourteenth, `--gpu-test-vectors`, goes with a PTX: its own test, below).
     let rest = [
         "--model", "out/flags-none", "--state-out", "out/flags-none.out", "--stats", "out/flags-none.json", "--gpu", "host", "--preload", "1",
-        "--warmup", "1", "--capture", "0", "--routing-out", "out/flags-none.r", "--chunk", "2",
+        "--warmup", "1", "--capture", "0", "--routing-out", "out/flags-none.r", "--chunk", "2", "--gpu-shard", "2", "--gpu-w2-placed", "none",
     ];
     for (given, missing) in [(["--state-in", "out/flags-none.state"], "layer"), (["--layer", "0"], "state-in")] {
         let mut args = vec!["stream", "layer"];
@@ -116,8 +116,11 @@ fn every_protocol_command_refuses_a_flag_it_does_not_read() {
         assert_eq!(code, 2, "stream layer without --{missing}: exit 2, stderr: {err}");
         assert!(err.contains(&format!("missing --{missing}")) && !err.contains("unknown flag"), "a flag `stream layer` reads was refused: {err}");
     }
-    // `stream head` likewise: each of its ten flags but `--gpu-test-vectors` given, one required missing.
-    let rest = ["--model", "out/flags-none", "--out", "out/flags-none.json", "--logits-out", "out/flags-none.bin", "--gpu", "host", "--chunk", "2", "--temp", "0.7", "--top-p", "0.9", "--warmup", "1"];
+    // `stream head` likewise: each of its twelve flags but `--gpu-test-vectors` given, one required missing.
+    let rest = [
+        "--model", "out/flags-none", "--out", "out/flags-none.json", "--logits-out", "out/flags-none.bin", "--gpu", "host", "--chunk", "2", "--temp", "0.7",
+        "--top-p", "0.9", "--warmup", "1", "--gpu-shard", "2", "--gpu-w2-placed", "none",
+    ];
     for (given, missing) in [(["--state-in", "out/flags-none.state"], "tokens"), (["--tokens", "out/flags-none.tokens"], "state-in")] {
         let mut args = vec!["stream", "head"];
         args.extend(given);

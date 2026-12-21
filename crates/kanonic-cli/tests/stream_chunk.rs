@@ -208,16 +208,19 @@ fn a_chunked_stream_is_the_one_token_stream_and_takes_the_chunk() {
 }
 
 /// `--chunk` is refused by name (exit 2) before anything loads: not a positive integer, or N > 1 with the capture on
-/// (it declines every chunked step, so the run would time the one-token path under the chunk's name). `stream head`'s
-/// sampler fields likewise.
+/// (it declines every chunked step, so the run would time the one-token path under the chunk's name); `--gpu-shard`
+/// with the capture on likewise (the fallback holds the experts whole on the first card). `stream head`'s sampler
+/// fields likewise.
 #[test]
 fn a_bad_chunk_or_sampler_field_is_refused_by_name() {
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 9] = [
         (&["stream", "layer", "--chunk", "0"], "kanonic-tools stream layer: --chunk `0` is not a positive integer"),
         (&["stream", "layer", "--chunk", "x"], "kanonic-tools stream layer: --chunk `x` is not a positive integer"),
         (&["stream", "layer", "--chunk", "-1"], "kanonic-tools stream layer: --chunk `-1` is not a positive integer"),
         (&["stream", "layer", "--chunk", "2"], "kanonic-tools stream layer: --chunk 2 needs --capture 0"),
         (&["stream", "layer", "--chunk", "2", "--capture", "1"], "kanonic-tools stream layer: --chunk 2 needs --capture 0"),
+        (&["stream", "layer", "--gpu-shard", "2"], "kanonic-tools stream layer: --gpu-shard needs --capture 0"),
+        (&["stream", "layer", "--gpu-shard", "2", "--capture", "1"], "kanonic-tools stream layer: --gpu-shard needs --capture 0"),
         (&["stream", "head", "--chunk", "0"], "kanonic-tools stream head: --chunk `0` is not a positive integer"),
         (&["stream", "head", "--temp", "warm"], "kanonic-tools stream head: --temp `warm` is not a number"),
     ];
