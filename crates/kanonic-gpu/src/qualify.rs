@@ -24,7 +24,7 @@ use kanonic_machine::sites::Sites;
 use kanonic_machine::ops::RawRows;
 use kanonic_machine::state::{MLA_KPASS_GRID, MLA_V_GRID, P_GRID};
 use kanonic_machine::ops::{kf19_scale_q115, RMS_EPS_DEN, RMS_EPS_E_MIN, RMS_OUT_GRID};
-use crate::backend::{af1b_obs_to_sites, bytes_of, cache_row_obs_to_sites, dense_batch, gate_obs_to_sites, k8_obs_to_sites, k9_obs_to_sites,
+use crate::backend::{af1b_obs_to_sites, bytes_of, cache_row_obs_to_sites, dense_batch, gate_obs_to_sites, Dense, k8_obs_to_sites, k9_obs_to_sites,
                      kv_obs_to_sites, vec_of, Af1Obs, Buf, CudaDevice, Device, K2mParts, K3pdaItem,
                      KdaPrepBufs, KdaPrepConsts, MidPasses, MidWork, Strided, K9_OBS, MID_STATS};
 use crate::vectors::{read, read_af1b, Af1Batch, In, Record, K1, K2, K3};
@@ -61,10 +61,11 @@ pub const MANIFEST: [Entry; 9] = [
 /// product, positions for the DSA scores, vectors or records otherwise; a multi-block kernel once a block count, four
 /// block counts a record). A device is admitted on exactly this coverage: a kernel that compared nothing or another
 /// count, and a kernel that is not listed, are refusals.
-pub const PINS: [(&str, &str, u64); 52] = [
+pub const PINS: [(&str, &str, u64); 53] = [
     ("exact", "K1", 14_664),
     ("exact", "K1C", 469_248),
     ("exact", "K1D", 938_496),
+    ("exact", "K1M", 1_745_016),
     ("exact", "K2M", 1_748),
     ("exact", "K2F", 1_748),
     ("exact", "K2FR", 1_748),
@@ -117,8 +118,8 @@ pub const PINS: [(&str, &str, u64); 52] = [
 ];
 
 /// The kernels of [`PINS`] only a device with a batched dense kernel runs (its `k1_many` answers): a card. The host
-/// device has none, so it compares nothing under these two names and is never admitted on [`PINS`].
-pub const BATCHED_DENSE: [&str; 2] = ["K1C", "K1D"];
+/// device has none, so it compares nothing under these names and is never admitted on [`PINS`].
+pub const BATCHED_DENSE: [&str; 3] = ["K1C", "K1D", "K1M"];
 
 /// The corpus, authenticated: each set's bytes, in the manifest's order.
 pub struct Corpus {
@@ -294,8 +295,10 @@ impl<D: Device> Run<'_, D> {
     }
 }
 
-/// K1 on one record: the rows' dots; then the same rows over a chunk of activations, x and −x alternating, at each
-/// chunk length that takes another batched kernel (K1C from 16 activations, K1D from 48), where the device has one.
+/// K1 on one record: the rows' dots; then the same rows over a chunk of activations, at every chunk length K1M takes
+/// (2 to 15: each length is its own instance of the kernel) and at one length each of K1C (32) and K1D (64), where the
+/// device has one. Activation j is x times (j + 1)(−1)^j, so every activation differs from every other and each slot's
+/// dot is the record's times that factor, exactly: a kernel that writes a token's dot into another token's slot differs.
 fn k1_record<D: Device>(r: &Run<D>, i: usize, v: &K1) -> Result<(), String> {
     if let Some(row) = (0..v.rows).find(|&row| v.e_rows[row] + v.x_e != v.grids[row]) {
         return Err(format!("{}: record {i}, row {row}: the record's own grid is not its row's plus its activation's", r.set));
@@ -305,11 +308,18 @@ fn k1_record<D: Device>(r: &Run<D>, i: usize, v: &K1) -> Result<(), String> {
     r.dev.sync();
     r.same("K1", i, "dot", &r.get::<i64>(d, v.rows), &v.dots)?;
     r.compared("K1", v.rows as u64);
-    for (t, kernel) in [(32usize, "K1C"), (64, "K1D")] {
-        if dense_batch(t).map(|(k1d, _)| k1d) != Some(kernel == "K1D") {
+    let lengths = (2..=15usize).map(|t| (t, Dense::K1M, "K1M")).chain([(32, Dense::K1C, "K1C"), (64, Dense::K1D, "K1D")]);
+    let factor = |j: usize| -> i64 { if j % 2 == 0 { j as i64 + 1 } else { -(j as i64 + 1) } };
+    for (t, dense, kernel) in lengths {
+        if dense_batch(t).map(|(k, _)| k) != Some(dense) {
             return Err(format!("{}: a chunk of {t} activations no longer takes {kernel}: the runner's chunk lengths are stale", r.set));
         }
-        let xt: Vec<i32> = (0..t).flat_map(|j| v.x.iter().map(move |&e| if j % 2 == 0 { e } else { -e })).collect();
+        let mut xt: Vec<i32> = Vec::with_capacity(t * v.x.len());
+        for j in 0..t {
+            for &e in &v.x {
+                xt.push(i32::try_from(e as i64 * factor(j)).map_err(|_| format!("{}: record {i}: activation {e} times {} leaves i32", r.set, factor(j)))?);
+            }
+        }
         let (xb, db) = (r.up(&xt), r.zeros(8 * t * v.rows));
         if r.dev.k1_many(q, xb, v.rows, v.cols, t, db).is_none() {
             continue;
@@ -317,9 +327,9 @@ fn k1_record<D: Device>(r: &Run<D>, i: usize, v: &K1) -> Result<(), String> {
         r.dev.sync();
         let got = r.get::<i64>(db, t * v.rows);
         for j in 0..t {
-            let want: Vec<i64> = v.dots.iter().map(|&dot| if j % 2 == 0 { dot } else { -dot }).collect();
-            r.same(kernel, i, if j % 2 == 0 { "dot(x) of activation" } else { "dot(-x) of activation" }, &got[j * v.rows..(j + 1) * v.rows], &want)
-                .map_err(|e| format!("{e} (activation {j} of {t})"))?;
+            let want: Vec<i64> = v.dots.iter().map(|&dot| dot * factor(j)).collect();
+            r.same(kernel, i, "dot of the scaled activation", &got[j * v.rows..(j + 1) * v.rows], &want)
+                .map_err(|e| format!("{e} (activation {j} of {t}, factor {})", factor(j)))?;
         }
         r.compared(kernel, (t * v.rows) as u64);
     }

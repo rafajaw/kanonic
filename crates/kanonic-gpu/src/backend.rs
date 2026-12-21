@@ -95,16 +95,33 @@ fn span(name: &'static str) -> kanonic_machine::timing::Span {
     kanonic_machine::timing::span(name)
 }
 
+/// The batched dense kernels: K1 over several activations in one launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dense {
+    /// K1's shape with an accumulator a token, the weights read once: 2..=[`K1M_MAX`] activations.
+    K1M,
+    /// 32 rows x 32 tokens a block, staged in shared memory.
+    K1C,
+    /// 32 rows a block, the whole chunk (up to 128 tokens) in it.
+    K1D,
+}
+
+/// The most activations one K1M launch takes (`K3Q_K1M_MAX` in the kernels).
+pub(crate) const K1M_MAX: usize = 16;
+
 /// Which batched dense kernel a chunk of `t` activations takes, and the most tokens one launch covers. `None` means
-/// the per-token K1. The boundaries were measured on an A100-SXM4-80GB: K1C is ahead from 32 (2.3×)
-/// and 0.6× at 8; K1D is ahead from 64 (2.3×, 3.3× at 128) and K1C is better at 32; K1D's tile is 128 tokens.
-pub(crate) fn dense_batch(t: usize) -> Option<(bool, usize)> {
-    if t < 16 {
+/// the per-token K1 (one activation). K1M reads the weights once for 2–15 activations where K1 a token reads them once
+/// each. K1C and K1D's boundaries were measured on an A100-SXM4-80GB: K1C is ahead from 32 (2.3×) and 0.6× at 8; K1D
+/// is ahead from 64 (2.3×, 3.3× at 128) and K1C is better at 32; K1D's tile is 128 tokens.
+pub(crate) fn dense_batch(t: usize) -> Option<(Dense, usize)> {
+    if t < 2 {
         None
+    } else if t < 16 {
+        Some((Dense::K1M, K1M_MAX))
     } else if t < 48 {
-        Some((false, 128))
+        Some((Dense::K1C, 128))
     } else {
-        Some((true, 128))
+        Some((Dense::K1D, 128))
     }
 }
 
@@ -1170,6 +1187,7 @@ pub struct CudaDevice {
     k1: *mut c_void,
     k1c: *mut c_void,
     k1d: *mut c_void,
+    k1m: *mut c_void,
     k5: *mut c_void,
     k6: *mut c_void,
     k2b: *mut c_void,
@@ -1255,7 +1273,7 @@ impl CudaDevice {
         let cu = Cuda::open_with(opts)?;
         let m = cu.module(ptx)?;
         let k1 = cu.function(m, "k3q_k1_dense")?;
-        let (k1c, k1d) = (cu.function(m, "k3q_k1c_dense")?, cu.function(m, "k3q_k1d_dense")?);
+        let (k1c, k1d, k1m) = (cu.function(m, "k3q_k1c_dense")?, cu.function(m, "k3q_k1d_dense")?, cu.function(m, "k3q_k1m_dense")?);
         let k3a = cu.function(m, "k3q_k3a_mxfp4")?;
         let (conv16, conv32) = (cu.function(m, "k3q_i16_to_f64")?, cu.function(m, "k3q_i32_to_f64_cm")?);
         let convd = cu.function(m, "k3q_f64_cm_to_dots")?;
@@ -1300,7 +1318,7 @@ impl CudaDevice {
             cu.function(m, "k3q_k16_af1_to_mxfp8")?,
             cu.function(m, "k3q_k17_rmsnorm_af1")?,
         ];
-        Ok(CudaDevice { cu, k1, k1c, k1d, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, kb3, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
+        Ok(CudaDevice { cu, k1, k1c, k1d, k1m, k5, k6, k2b, k8, k5d, kgr, k2m, k2mb, k2f, k2fb, k2fr, fused_store: Cell::new(true), k13f, fused_router: Cell::new(true), k6p, k6p_on: Cell::new(true), k3a, kpl, k3pda, k3pdam, k3pdas, kvs, sgate, kb3, k3pdam_table: std::cell::RefCell::new((0, 0)), k18, k19, knm, k11m, k14m, k13m, kmid, k9, kl, k12b, k16b, kgrb, k13mb, k14mb, knmb, k11mb, conv16, conv32, convd })
     }
 }
 
@@ -1359,15 +1377,17 @@ impl Device for CudaDevice {
         let (mut cb, mut tt, mut mm, mut d, mut rr, mut r) = (c, t as i32, m as i32, dots, rows as i32, r0 as i32);
         ok(self.cu.launch(self.convd, 4096, 256, &mut [arg(&mut cb), arg(&mut tt), arg(&mut mm), arg(&mut d), arg(&mut rr), arg(&mut r)]));
     }
-    /// K1C for a chunk under 48 activations, K1D for 48..=128 (the crossovers measured on an A100).
+    /// The batched kernel [`dense_batch`] names for `t` activations: K1M, K1C or K1D.
     fn k1_many(&self, q: Buf, x: Buf, rows: usize, cols: usize, t: usize, dots: Buf) -> Option<()> {
         let (mut q, mut x, mut d) = (q, x, dots);
         let (mut r, mut c, mut n) = (rows as i32, cols as i32, t as i32);
-        let (k1d, _) = dense_batch(t)?;
-        let (f, grid) = if k1d {
-            (self.k1d, rows.div_ceil(32) as u32)
-        } else {
-            (self.k1c, (rows.div_ceil(32) * t.div_ceil(32)) as u32)
+        let (kernel, _) = dense_batch(t)?;
+        let (f, grid) = match kernel {
+            Dense::K1M if t > K1M_MAX => return None,
+            // A warp a row, as K1.
+            Dense::K1M => (self.k1m, rows.div_ceil(THREADS as usize / 32) as u32),
+            Dense::K1D => (self.k1d, rows.div_ceil(32) as u32),
+            Dense::K1C => (self.k1c, (rows.div_ceil(32) * t.div_ceil(32)) as u32),
         };
         ok(self.cu.launch(f, grid, THREADS, &mut [arg(&mut q), arg(&mut x), arg(&mut r), arg(&mut c), arg(&mut n), arg(&mut d)]));
         Some(())
@@ -6874,19 +6894,22 @@ mod fp64_tile_tests {
 mod dense_batch_tests {
     use super::dense_batch;
 
-    /// The boundaries are the measured crossovers, not round numbers: 16 (K1 wins below), 48 (K1D wins above), and
-    /// K1D's 128-token tile.
+    /// The boundaries: one activation K1; 2–15 K1M (its launch takes up to 16); 16 K1C (K1 a token wins below it on an
+    /// A100), 48 (K1D wins above), and K1D's 128-token tile.
     #[test]
     fn the_dense_batch_policy_is_the_measured_crossover() {
+        use super::{Dense, K1M_MAX};
+        assert_eq!(dense_batch(0), None);
         assert_eq!(dense_batch(1), None);
-        assert_eq!(dense_batch(8), None);
-        assert_eq!(dense_batch(15), None);
-        assert_eq!(dense_batch(16), Some((false, 128)));
-        assert_eq!(dense_batch(32), Some((false, 128)));
-        assert_eq!(dense_batch(47), Some((false, 128)));
-        assert_eq!(dense_batch(48), Some((true, 128)));
-        assert_eq!(dense_batch(128), Some((true, 128)));
-        assert_eq!(dense_batch(2048), Some((true, 128)));
+        assert_eq!(dense_batch(2), Some((Dense::K1M, K1M_MAX)));
+        assert_eq!(dense_batch(8), Some((Dense::K1M, K1M_MAX)));
+        assert_eq!(dense_batch(15), Some((Dense::K1M, K1M_MAX)));
+        assert_eq!(dense_batch(16), Some((Dense::K1C, 128)));
+        assert_eq!(dense_batch(32), Some((Dense::K1C, 128)));
+        assert_eq!(dense_batch(47), Some((Dense::K1C, 128)));
+        assert_eq!(dense_batch(48), Some((Dense::K1D, 128)));
+        assert_eq!(dense_batch(128), Some((Dense::K1D, 128)));
+        assert_eq!(dense_batch(2048), Some((Dense::K1D, 128)));
     }
 }
 

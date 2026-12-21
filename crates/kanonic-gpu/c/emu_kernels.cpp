@@ -351,6 +351,13 @@ extern "C" void emu_k1c_dense(const int16_t *q, const int32_t *x, int rows, int 
     emu_launch_n(grid, 256, [&] { k3q_k1c_dense(q, x, rows, cols, T, (long long *)dots); });
 }
 
+// K1M: K1 over T activations in one launch at the card's block (8 rows a block, a warp a row).
+extern "C" void emu_k1m_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
+    unsigned per = K3Q_THREADS / K3Q_WARP;
+    emu_launch_n((unsigned)((rows + (int)per - 1) / (int)per), K3Q_THREADS,
+                 [&] { k3q_k1m_dense(q, x, rows, cols, T, (long long *)dots); });
+}
+
 // K1D: the whole chunk (up to 128 tokens) in the block, 16 accumulators a thread.
 extern "C" void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
     unsigned grid = (unsigned)((rows + K3Q_K1D_R - 1) / K3Q_K1D_R);

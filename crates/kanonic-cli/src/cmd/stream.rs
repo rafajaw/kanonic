@@ -16,7 +16,7 @@
 //!   kanonic-tools stream head  --model DIR --tokens JSON --state-in S --out OUT.json
 //!                    [--chunk N]   N = 1 (the default): `Model::head_one` per position, the generation's head; N > 1:
 //!                    `Model::head_chunk` over consecutive chunks of N, the check's head (one batched `lm_head` product
-//!                    where the backend has one: on a card from 16 positions).
+//!                    where the backend has one: on an unsharded card from 2 positions).
 //!                    [--gpu PTX|host --gpu-test-vectors DIR]   the head's products on a device, as `layer`.
 //!                    [--warmup 1]   the head run once over the first chunk first, its outputs discarded, so a device's
 //!                    uploads of the head's weights are not in the timed calls (`warm_s` apart).

@@ -583,6 +583,21 @@ extern "C" void emu_k1c_dense(const int16_t *q, const int32_t *x, int rows, int 
     for (void *p : all) CK(cudaFree(p));
 }
 
+// K1M keeps the activations' offset modulo 16 (as emu_k1_rows), so an unaligned case takes the scalar path here too.
+extern "C" void emu_k1m_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
+    int16_t *dq = up(q, (size_t)rows * (size_t)cols);
+    size_t sh = ((uintptr_t)x & 15u) / 4u;
+    int32_t *dxb = up<int32_t>(nullptr, (size_t)T * (size_t)cols + 4);
+    CK(cudaMemcpy(dxb + sh, x, 4 * (size_t)T * (size_t)cols, cudaMemcpyHostToDevice));
+    long long *dd = up<long long>(nullptr, (size_t)T * (size_t)rows);
+    unsigned per = K3Q_THREADS / K3Q_WARP;
+    K3Q_LAUNCH(k3q_k1m_dense, (unsigned)((rows + (int)per - 1) / (int)per), (unsigned)K3Q_THREADS, dq, dxb + sh, rows, cols, T, dd);
+    sync_check();
+    down((long long *)dots, dd, (size_t)T * (size_t)rows);
+    void *all[] = {dq, dxb, dd};
+    for (void *p : all) CK(cudaFree(p));
+}
+
 extern "C" void emu_k1d_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, int64_t *dots) {
     int16_t *dq = up(q, (size_t)rows * cols);
     int32_t *dx = up(x, (size_t)T * cols);

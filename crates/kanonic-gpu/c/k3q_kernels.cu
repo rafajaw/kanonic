@@ -19,6 +19,7 @@ struct k3q_v16 {
 };
 static __device__ inline k3q_v16 k3q_load16(const void *p) {
     k3q_v16 v;
+    if (((uintptr_t)p & 15u) != 0) __builtin_trap();   /* a card faults on a misaligned 16-byte load: so does this */
     memcpy(&v, p, 16);
     return v;
 }
@@ -65,6 +66,65 @@ extern "C" __global__ void k3q_k1_dense(const int16_t *q, const int32_t *x, int 
     }
     acc = k3q_warp_sum64(acc);
     if (lane == 0 && r < rows) dots[r] = acc;
+}
+
+// K1M: K1 over T activations (2..K3Q_K1M_MAX) in ONE launch, in K1's shape (a warp a row, blockDim.x / 32 rows a
+// block), each lane holding T accumulators, so a row's weights are read once for the T activations instead of once
+// each. x is [T][cols] i32, dots [T][rows] i64 (K1C's and K1D's layout). The 16-byte loads need the row, x and every
+// activation row aligned (cols % 4 == 0); otherwise the scalar path. T is a template constant so the accumulators stay
+// in registers; the kernel switches on T, the same for the whole grid. Exact for K1's reason: integer sums only.
+#define K3Q_K1M_MAX 16
+template <int T>
+static __device__ inline void k3q_k1m_body(const int16_t *q, const int32_t *x, int rows, int cols, long long *dots) {
+    int w = (int)(threadIdx.x / K3Q_WARP), lane = (int)(threadIdx.x % K3Q_WARP);
+    int r = (int)blockIdx.x * (int)(blockDim.x / K3Q_WARP) + w;
+    long long acc[T];
+    for (int j = 0; j < T; j++) acc[j] = 0;
+    if (r < rows) {
+        const int16_t *row = q + (size_t)r * (size_t)cols;
+        int c8 = 0;
+        if ((((uintptr_t)row | (uintptr_t)x) & 15u) == 0 && (cols & 3) == 0) {
+            c8 = cols & ~7;
+            for (int c = lane * 8; c < c8; c += K3Q_WARP * 8) {
+                k3q_v16 wq = k3q_load16(row + c);
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+                for (int j = 0; j < T; j++) {
+                    const int32_t *xj = x + (size_t)j * (size_t)cols + c;
+                    acc[j] += k3q_k1_mac8(wq, k3q_load16(xj), k3q_load16(xj + 4));
+                }
+            }
+        }
+        for (int c = c8 + lane; c < cols; c += K3Q_WARP) {
+            long long qv = (long long)row[c];
+            for (int j = 0; j < T; j++) acc[j] += qv * (long long)x[(size_t)j * (size_t)cols + c];
+        }
+    }
+    for (int j = 0; j < T; j++) {
+        long long s = k3q_warp_sum64(acc[j]);
+        if (lane == 0 && r < rows) dots[(size_t)j * (size_t)rows + r] = s;
+    }
+}
+extern "C" __global__ void k3q_k1m_dense(const int16_t *q, const int32_t *x, int rows, int cols, int T, long long *dots) {
+    switch (T) {
+    case 2: k3q_k1m_body<2>(q, x, rows, cols, dots); break;
+    case 3: k3q_k1m_body<3>(q, x, rows, cols, dots); break;
+    case 4: k3q_k1m_body<4>(q, x, rows, cols, dots); break;
+    case 5: k3q_k1m_body<5>(q, x, rows, cols, dots); break;
+    case 6: k3q_k1m_body<6>(q, x, rows, cols, dots); break;
+    case 7: k3q_k1m_body<7>(q, x, rows, cols, dots); break;
+    case 8: k3q_k1m_body<8>(q, x, rows, cols, dots); break;
+    case 9: k3q_k1m_body<9>(q, x, rows, cols, dots); break;
+    case 10: k3q_k1m_body<10>(q, x, rows, cols, dots); break;
+    case 11: k3q_k1m_body<11>(q, x, rows, cols, dots); break;
+    case 12: k3q_k1m_body<12>(q, x, rows, cols, dots); break;
+    case 13: k3q_k1m_body<13>(q, x, rows, cols, dots); break;
+    case 14: k3q_k1m_body<14>(q, x, rows, cols, dots); break;
+    case 15: k3q_k1m_body<15>(q, x, rows, cols, dots); break;
+    case 16: k3q_k1m_body<16>(q, x, rows, cols, dots); break;
+    default: break;   // the backend launches 2..K3Q_K1M_MAX only
+    }
 }
 
 // K2: one block per vector of n rows: the finest nonzero grid, the largest aligned magnitude, the base, then every
