@@ -336,6 +336,9 @@ pub fn main() {
                     st.ffn_chunk_calls.get(), st.ffn_chunk_tokens.get()
                 );
                 super::gpu::report_levers(st);
+                if let Some(l) = st.fp64_line() {
+                    eprintln!("{l}");
+                }
                 serde_json::json!({"device": name, "dense_calls": st.dense_calls.get(), "expert_calls": st.expert_calls.get(),
                     "k3pdam_calls": st.k3pdam_calls.get(), "k3pdam_items": st.k3pdam_items.get(), "bf16_groups": st.bf16_groups.get(), "bf16_stored": st.bf16_stored.get(),
                     "mid_calls": st.mid_calls.get(), "declined": st.declined.get(),
@@ -348,7 +351,7 @@ pub fn main() {
                     "ffn_chunk_calls": st.ffn_chunk_calls.get(), "ffn_chunk_tokens": st.ffn_chunk_tokens.get(),
                     "shard_products": st.shard_products.get(), "shard_expert_batches": st.shard_expert_batches.get(),
                     "w2_placed_slots": st.w2_placed_slots.get(), "w2_second_slots": st.w2_second_slots.get(),
-                    "ktime": ktime_rows(st, s.ps.len())})
+                    "fp64_dgemms": st.fp64_dgemms.get(), "ktime": ktime_rows(st, s.ps.len())})
             });
             // Opt-in phase timing (`--section-times 1`, `kanonic_machine::timing`): empty unless enabled.
             let timing = kanonic_machine::timing::take();
@@ -506,6 +509,9 @@ pub fn main() {
                     st.dense_calls.get(), st.declined.get(), st.tensors_uploaded.get(), st.bytes_uploaded.get(), st.fp64_dgemms.get()
                 );
                 super::gpu::report_levers(st);
+                if let Some(l) = st.fp64_line() {
+                    eprintln!("{l}");
+                }
                 serde_json::json!({"device": name, "dense_calls": st.dense_calls.get(), "declined": st.declined.get(),
                     "tensors_uploaded": st.tensors_uploaded.get(), "bytes_uploaded": st.bytes_uploaded.get(),
                     "fp64_dgemms": st.fp64_dgemms.get(), "shard_products": st.shard_products.get(), "ktime": ktime_rows(st, n)})

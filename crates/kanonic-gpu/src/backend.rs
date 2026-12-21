@@ -2897,12 +2897,12 @@ impl<D: Device> GpuBackend<D> {
                 let (a, b) = order_fp64_operands(xfd, qfd);
                 self.dev.bind();
                 let st = cu.dgemm_nt(n, m, cols, a, b, cfd);
-                self.stats.fp64_dgemms.set(self.stats.fp64_dgemms.get() + 1);
                 self.dev.sync();
                 if st != 0 {
                     eprintln!("FP64 route REFUSED: cuBLAS {}", crate::cublas::Cublas::status_name(st));
                     return None;
                 }
+                self.stats.fp64_dgemms.set(self.stats.fp64_dgemms.get() + 1);
                 let c: Vec<f64> = vec_of(&self.dev.read(cfd, n * m * 8));
                 for k in 0..n {
                     dots[t0 + k][r0..r1].copy_from_slice(&read_fp64_dots(&c, n, m, k));
@@ -3320,12 +3320,12 @@ impl<D: Device> GpuBackend<D> {
                 let (a, b) = order_fp64_operands(xfd, qfd);
                 self.dev.bind();
                 let st = cu.dgemm_nt(n, m, cols, a, b, cfd);
-                self.stats.fp64_dgemms.set(self.stats.fp64_dgemms.get() + 1);
                 if st != 0 {
                     self.dev.sync();
                     eprintln!("FP64 route REFUSED: cuBLAS {}", crate::cublas::Cublas::status_name(st));
                     return false;
                 }
+                self.stats.fp64_dgemms.set(self.stats.fp64_dgemms.get() + 1);
                 self.dev.f64_cm_to_dots(cfd, n, m, dots + (8 * rows * t0) as Buf, rows, r0);
                 r0 += m;
             }
