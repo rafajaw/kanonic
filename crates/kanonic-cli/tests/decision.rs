@@ -14,7 +14,7 @@ fn root() -> PathBuf {
 }
 
 fn kanonic(args: &[&str]) -> (i32, String) {
-    kanonic_env(args, &[])
+    common::both_ways(args, &|args| kanonic_env(args, &[]))
 }
 
 /// The binary with every inherited `K3Q_*` switch removed, then `env` applied.
@@ -130,6 +130,8 @@ fn a_decision_score_disputes_and_its_transcript_verifies() {
     let (rc, log) = kanonic(&["dispute", "--posts", dir, "--operator", dir, "--force-score", "0", "--transcript", "out/decision-dispute/wrong-pass.bin"]);
     assert!(rc == 2 && log.contains("the score is at the claim's LAST pass"), "a forced pass that is not the claim's last is refused: {log}");
     let (rc, log) = kanonic(&["dispute", "--posts", dir, "--operator", dir, "--force-score", "5", "--transcript", "out/decision-dispute/honest.bin"]);
+    common::no_room(&["challenge", "--posts", dir], &|args| kanonic_env(args, &[]));
+    common::no_room(&["dispute", "--posts", dir, "--operator", dir, "--force-score", "5"], &|args| kanonic_env(args, &[]));
     assert!(rc == 0 && log.contains("REFUTED"), "an honest forced challenge is refuted: {log}");
     let (rc, log) = kanonic(&["verify", "--posts", dir, "--transcript", "out/decision-dispute/honest.bin"]);
     assert!(rc == 0 && log.contains("REFUTED") && log.contains("holds the head only"), "the transcript replays with the head only, no embedding: {log}");

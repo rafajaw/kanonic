@@ -175,12 +175,23 @@ impl ChunkTraceCollector {
         }
     }
 
+    /// Token `t`'s digest of stage `j`'s vector, once it has arrived.
+    pub fn output(&self, t: usize, j: usize) -> Option<Digest> {
+        self.d.get(t)?.out.get(j).copied()
+    }
+
     /// The passes' digests in token order, after checking every one is complete for `layers` layers.
     pub fn digests(&self, layers: usize) -> &[TraceDigests] {
         for (t, d) in self.d.iter().enumerate() {
             assert!(d.out.len() == layers + 1 && d.mid.len() == layers, "token {t}: a trace has L + 1 outs and L mids");
         }
         &self.d
+    }
+
+    /// [`Self::digests`], taken out: no second copy of them.
+    pub fn into_digests(self, layers: usize) -> Vec<TraceDigests> {
+        self.digests(layers);
+        self.d
     }
 }
 

@@ -356,6 +356,15 @@ fn every_flag_value_that_does_not_parse_is_refused_by_name() {
         (vec!["check-tokens", "--posts", none, "--kernel-times", "on"], "kanonic check-tokens: --kernel-times `on` is not 0 or 1"),
         (vec!["check-tokens", "--posts", none, "--gpu-expert-budget-mb", "-1"], "kanonic check-tokens: --gpu-expert-budget-mb `-1` is not a count of MiB"),
         (vec!["claim", "--draft", "x"], "kanonic claim: --draft `x` is not a count of tokens"),
+        // The layer-by-layer replay: its directory exists already, and it takes no device.
+        (vec!["challenge", "--posts", none, "--by-layer", none], "kanonic challenge: --by-layer out/flags-none: not a directory"),
+        (vec!["dispute", "--posts", none, "--operator", none, "--by-layer", none], "kanonic dispute: --by-layer out/flags-none: not a directory"),
+        (vec!["challenge", "--posts", none, "--by-layer", "spec", "--gpu", "host"], "kanonic challenge: --by-layer replays on the CPU: it does not go with --gpu"),
+        (vec!["challenge", "--posts", none, "--by-layer", "spec", "--gpu-devices", "2"], "kanonic challenge: --by-layer replays on the CPU: it does not go with --gpu-devices"),
+        (vec!["challenge", "--posts", none, "--by-layer", "spec", "--gpu-shard", "garbage"], "kanonic challenge: --by-layer replays on the CPU: it does not go with --gpu-shard"),
+        (vec!["challenge", "--posts", none, "--by-layer", "spec", "--gpu-w2-placed", "none"], "kanonic challenge: --by-layer replays on the CPU: it does not go with --gpu-w2-placed"),
+        (vec!["challenge", "--posts", none, "--by-layer", "spec", "--kernel-times", "1"], "kanonic challenge: --by-layer replays on the CPU: it does not go with --kernel-times"),
+        (vec!["check-tokens", "--posts", none, "--by-layer", "spec"], "kanonic check-tokens: unknown flag --by-layer"),
     ];
     let mut fails = Vec::new();
     for (args, want) in &cases {

@@ -13,15 +13,19 @@
 //!
 //! ```text
 //! kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE]
-//!                   [--gpu PTX|host [--gpu-test-vectors DIR]]
+//!                   [--gpu PTX|host [--gpu-test-vectors DIR]] [--by-layer DIR]
 //!                   --model DIR --commitment FILE --model-root HEX   the machine (no default)
 //!   exit 0  no divergence: the posts replay exactly
 //!   exit 1  a divergence: the first trench whose root differs, or the first drawn token that differs
 //!   exit 2  refused: the posts are malformed or the reply has not ended, they name rules or weights this challenger
 //!           does not hold, post 0 is another request, or a flag is refused. Nothing was replayed
 //!   exit 3  this machine failed: the device asked for does not open or qualify, the model's commitment does not
-//!           check, or its config does not load. Nothing was replayed
+//!           check, or its config does not load. Nothing was replayed. With `--by-layer`, also a layer or an expert
+//!           that does not load, or a file of the replay that is not written or read back. Nothing was judged
 //! ```
+//!
+//! `--by-layer DIR` replays the claim one layer at a time (`kanonic_dispute::by_layer`), for a machine whose memory does
+//! not hold the model: the same answer, with the values between layers in files under `DIR`.
 //!
 //! `--gpu` runs the replay on a device (`docs/cli.md`). A device that does not open stops the command: a replay that
 //! fell back to the CPU would be read, and timed, as the device's. Whether the output's ids alone are the machine's is
@@ -29,6 +33,7 @@
 //!
 //! Run from the repository root.
 
+use kanonic_dispute::by_layer;
 use kanonic_dispute::honest::hex32;
 use kanonic_dispute::honest::{decode_root_at, load_model_at};
 use kanonic_dispute::request::{InferenceRequest, RequestError, Start};
@@ -43,14 +48,15 @@ pub(crate) fn args() -> BTreeMap<String, String> {
 pub fn main() {
     let a = args();
     // An unread flag is REFUSED. The machine is named by --model, --commitment and --model-root (no default).
-    kanonic_dispute::honest::refuse_unknown_flags(&a, &[&["accepted-starts", "expect-request", "gpu", "gpu-devices", "gpu-shard", "gpu-w2-placed", "gpu-test-vectors", "posts", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(), "kanonic challenge");
+    kanonic_dispute::honest::refuse_unknown_flags(&a, &[&["accepted-starts", "by-layer", "expect-request", "gpu", "gpu-devices", "gpu-shard", "gpu-w2-placed", "gpu-test-vectors", "posts", "start-state"][..], crate::RUN_FLAGS, super::gpu::DEVICE_FLAGS].concat(), "kanonic challenge");
     crate::apply_run_flags(&a, "kanonic challenge");
     super::gpu::refuse_vectors_without_a_ptx(&a, "kanonic challenge");
     super::gpu::require_vectors_with_a_ptx(&a, "kanonic challenge");
+    let by_layer = by_layer_dir(&a, "kanonic challenge");
     let machine = kanonic_dispute::honest::MachinePaths::from_args(&a, "kanonic challenge");
     eprintln!("kanonic challenge: {}", machine.describe());
     if !a.contains_key("posts") {
-        eprintln!("usage: kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]] --model DIR --commitment FILE --model-root HEX");
+        eprintln!("usage: kanonic challenge --posts DIR [--expect-request FILE] [--start-state FILE] [--accepted-starts FILE] [--gpu PTX|host [--gpu-test-vectors DIR]] [--by-layer DIR] --model DIR --commitment FILE --model-root HEX");
         std::process::exit(2);
     }
     // The posts, checked as a chain would accept them, then replayed to the first trench or token that differs.
@@ -58,14 +64,25 @@ pub fn main() {
     let dir = std::path::PathBuf::from(&a["posts"]);
     let post0 = read_post0(&dir, "kanonic challenge");
     if kanonic_dispute::wire::is_decision_request(&post0) {
-        decision_challenge(&a, &machine, &dir, &post0);
+        decision_challenge(&a, &machine, &dir, &post0, by_layer.as_deref());
         return;
     }
     let admitted = admit_posts(&a, &machine, &post0, "kanonic challenge", true);
+    if let Some(files) = &by_layer {
+        let start = posts_start_state(&a, &admitted, "kanonic challenge");
+        let load = |piece: &by_layer::Piece| kanonic_dispute::honest::load_piece_at(&machine, &piece.options());
+        let clock = std::time::Instant::now();
+        let found = by_layer::replay_posts(&load, &admitted.cfg, files, by_layer::Keep::Comparison, admitted.stream.request(), admitted.stream.posts(), &start);
+        let (_, found) = found.unwrap_or_else(|e| exit_by_layer(e, "kanonic challenge"));
+        eprintln!("kanonic challenge: the replay took {:.3} s, layer by layer, each layer's load counted", clock.elapsed().as_secs_f64());
+        crate::report_timing();
+        report(Ok(found), "the posts replay exactly");
+        return;
+    }
     let mut model = load_model_at(&machine);
     let device = super::gpu::install_device(&a, &mut model, "kanonic challenge");
     let model = model;
-    let start = posts_start_state(&a, &model, &admitted, "kanonic challenge");
+    let start = posts_start_state(&a, &admitted, "kanonic challenge");
     let clock = std::time::Instant::now();
     let found = kanonic_dispute::posts::replay_posts(&model, admitted.stream.request(), admitted.stream.posts(), &start);
     eprintln!("kanonic challenge: the replay took {:.3} s, the load and the device's opening not counted", clock.elapsed().as_secs_f64());
@@ -73,10 +90,13 @@ pub fn main() {
         d.report();
     }
     crate::report_timing();
+    report(found, "the posts replay exactly");
+}
+
+/// What a replay found, and the exit code that says it.
+fn report<D: std::fmt::Debug>(found: Result<Option<D>, kanonic_dispute::posts::PostsReplayError>, exact: &str) {
     match found {
-        Ok(None) => {
-            println!("NO DIVERGENCE: the posts replay exactly. Nothing to dispute.");
-        }
+        Ok(None) => println!("NO DIVERGENCE: {exact}. Nothing to dispute."),
         Ok(Some(d)) => {
             println!("DIVERGENCE {d:?}");
             std::process::exit(1);
@@ -84,6 +104,37 @@ pub fn main() {
         Err(e) => {
             eprintln!("the replay was not made: {e:?}");
             std::process::exit(2);
+        }
+    }
+}
+
+/// `--by-layer DIR`: where a layer-by-layer replay keeps its files. The directory exists already, and the replay runs on
+/// the CPU: a device flag beside it is refused (exit 2), not ignored.
+pub(crate) fn by_layer_dir(a: &BTreeMap<String, String>, tool: &str) -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(a.get("by-layer")?);
+    let device = ["gpu", "gpu-devices", "gpu-shard", "gpu-w2-placed"];
+    if let Some(flag) = device.iter().chain(super::gpu::DEVICE_FLAGS).find(|f| a.contains_key(**f)) {
+        eprintln!("{tool}: --by-layer replays on the CPU: it does not go with --{flag}");
+        std::process::exit(2);
+    }
+    if !dir.is_dir() {
+        eprintln!("{tool}: --by-layer {}: not a directory", dir.display());
+        std::process::exit(2);
+    }
+    Some(dir)
+}
+
+/// A layer-by-layer replay that gave no answer: refused as the whole-model replay is (exit 2), or this machine's
+/// failure (exit 3). Nothing was judged.
+pub(crate) fn exit_by_layer(e: by_layer::ByLayerError, tool: &str) -> ! {
+    match e {
+        by_layer::ByLayerError::Replay(e) => {
+            eprintln!("the replay was not made: {e:?}");
+            std::process::exit(2);
+        }
+        by_layer::ByLayerError::Machine(e) => {
+            eprintln!("{tool}: this machine failed: {e}. Nothing was judged");
+            std::process::exit(3);
         }
     }
 }
@@ -234,7 +285,7 @@ pub(crate) fn admit_decision_posts(a: &BTreeMap<String, String>, machine: &kanon
 }
 
 /// The state a decision claim starts from: the verifier's own, or the empty state's.
-pub(crate) fn decision_start_state(a: &BTreeMap<String, String>, model: &kanonic_machine::model::Model, admitted: &AdmittedDecision, tool: &str) -> State {
+pub(crate) fn decision_start_state(a: &BTreeMap<String, String>, admitted: &AdmittedDecision, tool: &str) -> State {
     match kanonic_dispute::honest::start_state_from_args(
         a,
         tool,
@@ -244,7 +295,7 @@ pub(crate) fn decision_start_state(a: &BTreeMap<String, String>, model: &kanonic
         admitted.authorized.get(&admitted.request.start.root()).map(|e| e.position).or(if admitted.request.start.state_root == admitted.empty_state_root { Some(0) } else { None }),
     ) {
         Some(st) => st,
-        None if admitted.request.start.state_root == admitted.empty_state_root => model.new_state(),
+        None if admitted.request.start.state_root == admitted.empty_state_root => State::empty_for(&admitted.cfg),
         None => {
             eprintln!("{tool}: the request starts from an authorized start: give its state with --start-state FILE");
             std::process::exit(2);
@@ -255,28 +306,27 @@ pub(crate) fn decision_start_state(a: &BTreeMap<String, String>, model: &kanonic
 /// **The decision claim's challenge** (spec §8.8): post 0 the decision request, then the prompt-only trenches, then the
 /// last post carrying the score. The replay recomputes every trench's operations root and the score at the last pass; a
 /// wrong score is a divergence like a wrong root.
-fn decision_challenge(a: &BTreeMap<String, String>, machine: &kanonic_dispute::honest::MachinePaths, dir: &std::path::Path, post0: &[u8]) {
+fn decision_challenge(a: &BTreeMap<String, String>, machine: &kanonic_dispute::honest::MachinePaths, dir: &std::path::Path, post0: &[u8], by_layer: Option<&std::path::Path>) {
+    const EXACT: &str = "the decision claim replays exactly (every trench and the score)";
     let admitted = admit_decision_posts(a, machine, dir, post0, "kanonic challenge", true);
+    let start = decision_start_state(a, &admitted, "kanonic challenge");
+    if let Some(files) = by_layer {
+        let load = |piece: &by_layer::Piece| kanonic_dispute::honest::load_piece_at(machine, &piece.options());
+        let found = by_layer::replay_decision(&load, &admitted.cfg, files, by_layer::Keep::Comparison, &admitted.request, &admitted.stream, &start);
+        let (_, found) = found.unwrap_or_else(|e| exit_by_layer(e, "kanonic challenge"));
+        crate::report_timing();
+        report(Ok(found), EXACT);
+        return;
+    }
     let mut model = load_model_at(machine);
     let device = super::gpu::install_device(a, &mut model, "kanonic challenge");
     let model = model;
-    let start = decision_start_state(a, &model, &admitted, "kanonic challenge");
     let found = kanonic_dispute::posts::replay_decision(&model, &admitted.request, &admitted.stream, &start);
     if let Some(d) = &device {
         d.report();
     }
     crate::report_timing();
-    match found {
-        Ok(None) => println!("NO DIVERGENCE: the decision claim replays exactly (every trench and the score). Nothing to dispute."),
-        Ok(Some(d)) => {
-            println!("DIVERGENCE {d:?}");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("the replay was not made: {e:?}");
-            std::process::exit(2);
-        }
-    }
+    report(found, EXACT);
 }
 
 /// A claim's posts as a chain would accept them, with what the reader holds of its own: its config, its model root
@@ -377,7 +427,7 @@ pub(crate) fn admit_posts(a: &BTreeMap<String, String>, machine: &kanonic_disput
 }
 
 /// The start state the posts' request names: `--start-state FILE` (an authorized start's bytes), or the empty state.
-pub(crate) fn posts_start_state(a: &BTreeMap<String, String>, model: &kanonic_machine::model::Model, admitted: &AdmittedPosts, tool: &str) -> State {
+pub(crate) fn posts_start_state(a: &BTreeMap<String, String>, admitted: &AdmittedPosts, tool: &str) -> State {
     match kanonic_dispute::honest::start_state_from_args(
         a,
         tool,
@@ -386,7 +436,7 @@ pub(crate) fn posts_start_state(a: &BTreeMap<String, String>, model: &kanonic_ma
         admitted.authorized.get(&admitted.stream.request().start.root()).map(|e| e.position).or(if admitted.stream.request().start.state_root == admitted.empty_state_root { Some(0) } else { None }),
     ) {
         Some(st) => st,
-        None if admitted.stream.request().start.state_root == admitted.empty_state_root => model.new_state(),
+        None if admitted.stream.request().start.state_root == admitted.empty_state_root => State::empty_for(&admitted.cfg),
         None => {
             eprintln!("{tool}: the request starts from an authorized start: give its state with --start-state FILE");
             std::process::exit(2);

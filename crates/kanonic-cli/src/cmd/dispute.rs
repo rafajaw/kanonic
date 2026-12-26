@@ -26,7 +26,7 @@
 //!
 //! ```text
 //! kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE]
-//!                 [--force-trench J | --force-token P | --force-score P] [--transcript FILE]
+//!                 [--force-trench J | --force-token P | --force-score P] [--transcript FILE] [--by-layer DIR]
 //!                 --model DIR --commitment FILE --model-root HEX   the machine (no default)
 //!   exit 0  nothing to dispute, or the (forced) challenge is refuted
 //!   exit 1  fraud ruled
@@ -39,18 +39,53 @@
 //!   exit 6  the referee's defect: an unexpected failure while ruling. Nothing was judged
 //! ```
 //!
+//! `--by-layer DIR` plays the same game without the whole model in memory: the replay runs one layer at a time
+//! (`kanonic_dispute::by_layer`), its files under `DIR`, and the referee loads only the piece the move needs, as
+//! `kanonic verify` does. The defender then answers from its kept trench or from that replay, from the request's start:
+//! its snapshots are not read.
+//!
 //! Run from the repository root.
 
+use kanonic_dispute::adjudicate::Evidence;
+use kanonic_dispute::by_layer::{self, Keep, Piece, Replay};
 use kanonic_dispute::game::{Game, Outcome, Phase, Target};
-use kanonic_dispute::honest::load_model_at;
+use kanonic_dispute::honest::{load_model_at, load_piece_at, MachinePaths};
 use kanonic_dispute::layout::TrenchDigests;
 use kanonic_dispute::play::{challenger_move, defender_reveal, evidence, target_of, trench_from, Held, Move};
-use kanonic_dispute::posts::{replay_posts_kept, PostStream};
+use kanonic_dispute::posts::{replay_posts_kept, Diverged, PostStream, PostsDivergence};
 use kanonic_dispute::play::Snapshot;
+use kanonic_load::weights::{Globals, LayerHalf};
 use kanonic_machine::model::Model;
 use kanonic_machine::state::State;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+const TOOL: &str = "kanonic dispute";
+
+/// The machine a dispute runs on: the whole model in memory, or, with `--by-layer`, one piece of it at a time.
+enum Machine<'a> {
+    Whole(&'a Model),
+    ByLayer(&'a Replay<'a>, &'a MachinePaths),
+}
+
+impl Machine<'_> {
+    /// The referee's answer to the evidence `submit` hands it: by the whole model, or by the one piece the game `needs`,
+    /// loaded for it.
+    fn rule<T>(&self, needs: Option<(Vec<usize>, Globals, Option<LayerHalf>)>, submit: impl FnOnce(&Model) -> T) -> T {
+        match self {
+            Machine::Whole(model) => submit(model),
+            Machine::ByLayer(_, paths) => {
+                let (layers, globals, half) = needs.expect("evidence is awaited");
+                submit(&super::verify::load_referee_model(paths, &layers, &globals, half))
+            }
+        }
+    }
+}
+
+/// What a layer-by-layer replay answered, or this process ends by name ([`super::challenge::exit_by_layer`]).
+fn answered<T>(r: Result<T, by_layer::ByLayerError>) -> T {
+    r.unwrap_or_else(|e| super::challenge::exit_by_layer(e, TOOL))
+}
 
 /// **The decision claim's dispute** (spec §8.8): the score is a rule point the game opens on. The challenger replays the
 /// claim; a score that differs is the dispute (a wrong tree is a different dispute, not built for decision claims). The
@@ -61,7 +96,7 @@ use std::path::Path;
 /// (`--operator`, written by `kanonic claim --trenches-dir`) when it folds to the posted root, else by a replay.
 fn decision_tree_dispute(
     a: &BTreeMap<String, String>,
-    model: &kanonic_machine::model::Model,
+    machine: &Machine<'_>,
     admitted: &super::challenge::AdmittedDecision,
     start: &kanonic_machine::state::State,
     j: u64,
@@ -73,10 +108,16 @@ fn decision_tree_dispute(
     });
     println!("GAME: trench {j}, passes {:?}, opened at a decision trench", game.passes());
     // The challenger's own trench: its replay of the claim's input.
-    let (at_start, own) = kanonic_dispute::posts::decision_trench(model, &admitted.request, start, j).unwrap_or_else(|e| {
-        eprintln!("the trench's replay failed: {e:?}");
-        std::process::exit(2);
-    });
+    let trench = |model: &Model, j: u64, what: &str| {
+        kanonic_dispute::posts::decision_trench(model, &admitted.request, start, j).unwrap_or_else(|e| {
+            eprintln!("the {what}'s replay failed: {e:?}");
+            std::process::exit(2);
+        })
+    };
+    let (at_start, own) = match machine {
+        Machine::Whole(model) => trench(model, j, "trench"),
+        Machine::ByLayer(replay, _) => (State::empty_for(&admitted.cfg), replay.digests(j)),
+    };
     // The DEFENDER's: the operator's kept trench (`kanonic claim --trenches-dir`) when it folds to the posted root, else
     // the same replay (anyone can defend a true claim that way). Before, the defender always replayed, so a false tree
     // the operator kept could never be revealed and the game could never rule on it: it ended "no
@@ -89,17 +130,11 @@ fn decision_tree_dispute(
         println!("defender: trench {j} by a replay of the claim's input");
         own.clone()
     });
-    let prev = if j == 1 {
-        kanonic_dispute::layout::TrenchDigests::of_state(start)
-    } else {
-        let (pstart, pdigests) = kanonic_dispute::posts::decision_trench(model, &admitted.request, start, j - 1).unwrap_or_else(|e| {
-            eprintln!("the previous trench's replay failed: {e:?}");
-            std::process::exit(2);
-        });
-        let _ = pstart;
-        pdigests
+    let prev = match machine {
+        Machine::ByLayer(replay, _) => replay.digests_before(j),
+        Machine::Whole(_) if j == 1 => TrenchDigests::of_state(start),
+        Machine::Whole(model) => trench(model, j - 1, "previous trench").1,
     };
-    let held = kanonic_dispute::play::Held { start: &at_start, prev: &prev, digests: &own };
     let mut transcript: Vec<u8> = kanonic_dispute::transcript::encode_target(Target::Trench(j)).to_vec();
     loop {
         match game.phase() {
@@ -130,7 +165,11 @@ fn decision_tree_dispute(
                 transcript.extend_from_slice(&kanonic_dispute::transcript::encode_point(i));
             }
             Phase::AwaitEvidence { at } => {
-                let ev = kanonic_dispute::play::evidence(&game, model, &held).unwrap_or_else(|| {
+                let ev = match machine {
+                    Machine::Whole(model) => evidence(&game, model, &Held { start: &at_start, prev: &prev, digests: &own }),
+                    Machine::ByLayer(replay, _) => answered(replay.evidence(&game, &prev, &own)),
+                };
+                let ev = ev.unwrap_or_else(|| {
                     eprintln!("no evidence could be built at {at:?}");
                     std::process::exit(3);
                 });
@@ -142,7 +181,7 @@ fn decision_tree_dispute(
                 if let Some((layers, globals, half)) = game.needs() {
                     println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
                 }
-                match game.submit_bytes(model, &bytes) {
+                match machine.rule(game.needs(), |model| game.submit_bytes(model, &bytes)) {
                     Err(f) => super::verify::exit_referee_failure(f),
                     Ok(Err(v)) => {
                         eprintln!("VOID EVIDENCE at {at:?}: {v:?}");
@@ -175,7 +214,7 @@ fn decision_tree_dispute(
     }
 }
 
-fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::honest::MachinePaths, dir: &std::path::Path, post0: &[u8], forced: Option<Target>) {
+fn decision_dispute(a: &BTreeMap<String, String>, paths: &MachinePaths, dir: &std::path::Path, post0: &[u8], forced: Option<Target>, files: Option<&Path>) {
     use kanonic_dispute::game::{Outcome, ScoreGame};
     use kanonic_dispute::posts::DecisionDivergence;
     // The forced targets, checked before anything is loaded (a parsed trench must never be dropped, and an incomplete
@@ -195,7 +234,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
     };
     // A TRENCH can be disputed as it is published: the reader accepts a prefix, and the replay compares the trenches
     // it holds (the score is the last post's, so a prefix's challenge is a tree challenge).
-    let admitted = super::challenge::admit_decision_posts(a, machine, dir, post0, "kanonic dispute", false);
+    let admitted = super::challenge::admit_decision_posts(a, paths, dir, post0, TOOL, false);
     let forced = a.contains_key("force-score");
     if forced {
         if !admitted.stream.is_complete() {
@@ -219,18 +258,27 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
             std::process::exit(2);
         }
     }
-    let model = load_model_at(machine);
-    let start = super::challenge::decision_start_state(a, &model, &admitted, "kanonic dispute");
+    let start = super::challenge::decision_start_state(a, &admitted, TOOL);
+    let load = |piece: &Piece| load_piece_at(paths, &piece.options());
+    let by_layer = files.map(|files| answered(by_layer::replay_decision(&load, &admitted.cfg, files, Keep::Evidence, &admitted.request, &admitted.stream, &start)));
+    let model = by_layer.is_none().then(|| load_model_at(paths));
+    let machine = match (&by_layer, &model) {
+        (Some((replay, _)), _) => Machine::ByLayer(replay, paths),
+        (None, model) => Machine::Whole(model.as_ref().expect("the whole model, just loaded")),
+    };
     if let Some(j) = forced_trench {
         // The lying challenger at a trench: it opens the tree game there whatever its replay found.
         println!("FORCED: a challenge of {:?}, whatever the replay found", Target::Trench(j));
-        decision_tree_dispute(a, &model, &admitted, &start, j);
+        decision_tree_dispute(a, &machine, &admitted, &start, j);
         return;
     }
-    let found = kanonic_dispute::posts::replay_decision(&model, &admitted.request, &admitted.stream, &start).unwrap_or_else(|e| {
-        eprintln!("the replay was not made: {e:?}");
-        std::process::exit(2);
-    });
+    let found = match (&machine, &by_layer) {
+        (Machine::Whole(model), _) => kanonic_dispute::posts::replay_decision(model, &admitted.request, &admitted.stream, &start).unwrap_or_else(|e| {
+            eprintln!("the replay was not made: {e:?}");
+            std::process::exit(2);
+        }),
+        (_, found) => found.as_ref().and_then(|(_, found)| found.clone()),
+    };
     match (&found, forced) {
         (None, false) => {
             if admitted.stream.is_complete() {
@@ -246,7 +294,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
         }
         (Some(DecisionDivergence::Ops { post }), _) => {
             println!("DIVERGENCE Ops {{ post: {post} }}");
-            decision_tree_dispute(a, &model, &admitted, &start, *post);
+            decision_tree_dispute(a, &machine, &admitted, &start, *post);
         }
         (Some(DecisionDivergence::Score { post, claimed, ours }), _) => {
             println!("DIVERGENCE Score {{ post: {post}, claimed: {claimed:?}, ours: {ours:?} }}");
@@ -259,16 +307,20 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
     });
     println!("GAME: trench {}, passes {:?}, opened at the score", game.trench(), game.passes());
     // The defender: the last trench by a replay of the claim's input (the score's evidence is recomputed from it).
-    let (j, digests, values) = kanonic_dispute::posts::decision_last_trench(&model, &admitted.request, &start).unwrap_or_else(|e| {
-        eprintln!("the defender's replay failed: {e:?}");
-        std::process::exit(2);
-    });
-    println!("defender: trench {j} by a replay of the claim's input");
-    let prev = kanonic_dispute::layout::TrenchDigests::of_state(&start);
-    let own = kanonic_dispute::adjudicate::OwnTrench { data: digests.data(), values: &values, start: &start, prev: prev.data() };
-    let shape = *game.shape();
-    let q = game.passes().end - 1 - game.passes().start;
-    let ev = kanonic_dispute::adjudicate::evidence_for_token(&shape, &own, game.known(), q);
+    let ev: Evidence = match &machine {
+        Machine::Whole(model) => {
+            let (_, digests, values) = kanonic_dispute::posts::decision_last_trench(model, &admitted.request, &start).unwrap_or_else(|e| {
+                eprintln!("the defender's replay failed: {e:?}");
+                std::process::exit(2);
+            });
+            let prev = TrenchDigests::of_state(&start);
+            let own = kanonic_dispute::adjudicate::OwnTrench { data: digests.data(), values: &values, start: &start, prev: prev.data() };
+            let q = game.passes().end - 1 - game.passes().start;
+            kanonic_dispute::adjudicate::evidence_for_token(game.shape(), &own, game.known(), q)
+        }
+        Machine::ByLayer(replay, _) => answered(replay.score_evidence(&game)),
+    };
+    println!("defender: trench {} by a replay of the claim's input", game.trench());
     let Some(bytes) = kanonic_dispute::moves::encode_evidence(game.cfg(), &ev) else {
         eprintln!("the evidence holds a value that is not canonical");
         std::process::exit(3);
@@ -277,7 +329,7 @@ fn decision_dispute(a: &BTreeMap<String, String>, machine: &kanonic_dispute::hon
     if let Some((layers, globals, half)) = game.needs() {
         println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
     }
-    match game.submit_bytes(&model, &bytes).unwrap_or_else(|f| super::verify::exit_referee_failure(f)) {
+    match machine.rule(game.needs(), |model| game.submit_bytes(model, &bytes)).unwrap_or_else(|f| super::verify::exit_referee_failure(f)) {
         Ok(outcome) => {
             // The score game as one transcript: the target (tag 2 and the claim's last pass), then the evidence.
             if let Some(path) = a.get("transcript") {
@@ -363,19 +415,25 @@ fn replayed_trench(model: &Model, stream: &PostStream, operator: &Path, start: &
 
 /// Trench `j`'s digests as the defender holds them: the kept file when it folds to the posted root, else a replay. It
 /// prints where they came from.
-fn defender_digests(model: &Model, stream: &PostStream, operator: &Path, start: &State, j: u64) -> Option<TrenchDigests> {
+fn defender_digests(machine: &Machine<'_>, stream: &PostStream, operator: &Path, start: &State, j: u64) -> Option<TrenchDigests> {
     let posted = stream.posts().iter().find(|p| p.index == j).expect("an accepted trench").ops_root;
     if let Some(kept) = read_kept_trench(operator, j, &posted) {
         return Some(kept);
     }
-    let (_, digests, source) = replayed_trench(model, stream, operator, start, j);
+    let (digests, source) = match machine {
+        Machine::Whole(model) => {
+            let (_, digests, source) = replayed_trench(model, stream, operator, start, j);
+            (digests, source)
+        }
+        Machine::ByLayer(replay, _) => (replay.digests(j), "the layer-by-layer replay, from the request's start".to_string()),
+    };
     println!("defender: trench {j} by {source}");
     Some(digests)
 }
 
 pub fn main() {
     let a = super::challenge::args();
-    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["accepted-starts", "force-token", "force-trench", "operator", "posts", "force-score", "start-state", "transcript"][..], crate::RUN_FLAGS].concat()), "kanonic dispute");
+    kanonic_dispute::honest::refuse_unknown_flags(&a, &crate::get_known_flags(&[&["accepted-starts", "by-layer", "force-token", "force-trench", "operator", "posts", "force-score", "start-state", "transcript"][..], crate::RUN_FLAGS].concat()), "kanonic dispute");
     crate::apply_run_flags(&a, "kanonic dispute");
     crate::announce_testing_flags(&a);
     // Every flag value is read here FIRST, before the inputs are required: `--force-score`'s is used
@@ -383,10 +441,11 @@ pub fn main() {
     let number = |flag: &str| -> Option<u64> { crate::get_flag(&a, "kanonic dispute", flag, "a number") };
     let (force_trench, force_token) = (number("force-trench"), number("force-token"));
     let _: Option<u64> = crate::get_flag(&a, "kanonic dispute", "force-score", "a pass number");
-    let machine = kanonic_dispute::honest::MachinePaths::from_args(&a, "kanonic dispute");
-    eprintln!("kanonic dispute: {}", machine.describe());
+    let files = super::challenge::by_layer_dir(&a, TOOL);
+    let paths = MachinePaths::from_args(&a, TOOL);
+    eprintln!("kanonic dispute: {}", paths.describe());
     let (true, Some(operator)) = (a.contains_key("posts"), a.get("operator").map(std::path::PathBuf::from)) else {
-        eprintln!("usage: kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE] [--force-trench J | --force-token P | --force-score P] [--transcript FILE] --model DIR --commitment FILE --model-root HEX");
+        eprintln!("usage: kanonic dispute --posts DIR --operator DIR [--start-state FILE] [--accepted-starts FILE] [--force-trench J | --force-token P | --force-score P] [--transcript FILE] [--by-layer DIR] --model DIR --commitment FILE --model-root HEX");
         std::process::exit(2);
     };
     let forced = match (force_trench, force_token) {
@@ -402,7 +461,7 @@ pub fn main() {
     let dir = std::path::PathBuf::from(&a["posts"]);
     let post0 = super::challenge::read_post0(&dir, "kanonic dispute");
     if kanonic_dispute::wire::is_decision_request(&post0) {
-        decision_dispute(&a, &machine, &dir, &post0, forced);
+        decision_dispute(&a, &paths, &dir, &post0, forced, files.as_deref());
         return;
     }
     // `--force-score` is a decision claim's challenge (spec §8.8): on a token claim it is refused, never ignored.
@@ -411,23 +470,31 @@ pub fn main() {
         std::process::exit(2);
     }
     // A dispute does not wait for the reply's end: the posts accepted so far are what it is about.
-    let admitted = super::challenge::admit_posts(&a, &machine, &post0, "kanonic dispute", false);
+    let admitted = super::challenge::admit_posts(&a, &paths, &post0, TOOL, false);
     let stream = &admitted.stream;
-    let model = load_model_at(&machine);
-    let start = super::challenge::posts_start_state(&a, &model, &admitted, "kanonic dispute");
+    let start = super::challenge::posts_start_state(&a, &admitted, TOOL);
     // The challenger: its own replay of the posts.
-    let own = replay_posts_kept(&model, stream.request(), stream.posts(), &start).unwrap_or_else(|e| {
-        eprintln!("the replay was not made: {e:?}");
-        std::process::exit(2);
+    let load = |piece: &Piece| load_piece_at(&paths, &piece.options());
+    let by_layer = files.as_deref().map(|files| answered(by_layer::replay_posts(&load, &admitted.cfg, files, Keep::Evidence, stream.request(), stream.posts(), &start)));
+    let model = by_layer.is_none().then(|| load_model_at(&paths));
+    let own: Option<Diverged> = model.as_ref().and_then(|model| {
+        replay_posts_kept(model, stream.request(), stream.posts(), &start).unwrap_or_else(|e| {
+            eprintln!("the replay was not made: {e:?}");
+            std::process::exit(2);
+        })
     });
-    let (target, own) = match (forced, own) {
+    let (machine, found): (Machine<'_>, Option<PostsDivergence>) = match (&by_layer, &model) {
+        (Some((replay, found)), _) => (Machine::ByLayer(replay, &paths), found.clone()),
+        (None, model) => (Machine::Whole(model.as_ref().expect("the whole model, just loaded")), own.as_ref().map(|o| o.divergence.clone())),
+    };
+    let (target, found) = match (forced, found) {
         (Some(t), _) => {
             println!("FORCED: a challenge of {t:?}, whatever the replay found");
             (t, None)
         }
-        (None, Some(o)) => {
-            println!("DIVERGENCE {:?}", o.divergence);
-            (target_of(&o.divergence), Some(o))
+        (None, Some(d)) => {
+            println!("DIVERGENCE {d:?}");
+            (target_of(&d), Some(d))
         }
         (None, None) => {
             println!("NO DIVERGENCE: the posts replay exactly. Nothing to dispute.");
@@ -442,12 +509,17 @@ pub fn main() {
     println!("GAME: trench {j}, passes {:?}, opened at {target:?}", game.passes());
     // The game as one artifact: the target, then every move that counted.
     let mut transcript: Vec<u8> = kanonic_dispute::transcript::encode_target(target).to_vec();
+    // The honest challenger's move: from what its replay kept of the trench, or from the layer-by-layer replay.
+    let honest_move = |game: &Game, found: &PostsDivergence| match &machine {
+        Machine::Whole(model) => own.as_ref().and_then(|own| challenger_move(game, model, own)),
+        Machine::ByLayer(replay, _) => answered(replay.challenger_move(game, found)),
+    };
     // The defender's digests of the trench: read or recomputed when the first reveal is owed.
     let mut defender: Option<Option<TrenchDigests>> = None;
     loop {
         match game.phase() {
             Phase::AwaitReveal { node } => {
-                let digests = defender.get_or_insert_with(|| defender_digests(&model, stream, &operator, &start, j));
+                let digests = defender.get_or_insert_with(|| defender_digests(&machine, stream, &operator, &start, j));
                 let reveal = digests.as_ref().and_then(|d| defender_reveal(&game, d)).map(|r| kanonic_dispute::moves::encode_reveal(&r));
                 match reveal.as_ref().map(|r| game.reveal_bytes(r)) {
                     Some(Ok(())) => {
@@ -467,8 +539,8 @@ pub fn main() {
             }
             Phase::AwaitPoint { branches } => {
                 // The honest challenger's move; the lying one takes the first branch.
-                let mv = match &own {
-                    Some(o) => challenger_move(&game, &model, o),
+                let mv = match &found {
+                    Some(d) => honest_move(&game, d),
                     None => Some(Move::Point(0)),
                 };
                 match mv {
@@ -489,23 +561,30 @@ pub fn main() {
                 }
             }
             Phase::AwaitEvidence { at } => {
-                let ev = match &own {
-                    Some(o) => match challenger_move(&game, &model, o) {
+                let ev = match &found {
+                    Some(d) => match honest_move(&game, d) {
                         Some(Move::Evidence(e)) => Some(e),
                         _ => None,
                     },
                     None => {
                         // The lying challenger has nothing to prove. The defender's evidence refutes it: the state at
                         // the trench's start by replay, and the digests of this trench and the one before.
-                        let (at_start, replayed, source) = replayed_trench(&model, stream, &operator, &start, j);
-                        println!("defender: the state at trench {j}'s start by {source}");
+                        let (at_start, replayed) = match &machine {
+                            Machine::Whole(model) => {
+                                let (at_start, replayed, source) = replayed_trench(model, stream, &operator, &start, j);
+                                println!("defender: the state at trench {j}'s start by {source}");
+                                (at_start, replayed)
+                            }
+                            Machine::ByLayer(replay, _) => (start.clone(), replay.digests(j)),
+                        };
                         let posted = stream.posts().iter().find(|p| p.index == j).expect("an accepted trench").ops_root;
-                        let digests = Some(read_kept_trench(&operator, j, &posted).unwrap_or(replayed));
-                        let prev = if j == 1 { Some(TrenchDigests::of_state(&at_start)) } else { defender_digests(&model, stream, &operator, &start, j - 1) };
-                        match (&digests, &prev) {
-                            (Some(d), Some(p)) => evidence(&game, &model, &Held { start: &at_start, prev: p, digests: d }),
-                            _ => None,
-                        }
+                        let digests = read_kept_trench(&operator, j, &posted).unwrap_or(replayed);
+                        // Before trench 1 the state is the start's own.
+                        let prev = if j == 1 { Some(TrenchDigests::of_state(&at_start)) } else { defender_digests(&machine, stream, &operator, &start, j - 1) };
+                        prev.and_then(|prev| match &machine {
+                            Machine::Whole(model) => evidence(&game, model, &Held { start: &at_start, prev: &prev, digests: &digests }),
+                            Machine::ByLayer(replay, _) => answered(replay.evidence(&game, &prev, &digests)),
+                        })
                     }
                 };
                 let Some(ev) = ev else {
@@ -526,7 +605,7 @@ pub fn main() {
                 if let Some((layers, globals, half)) = game.needs() {
                     println!("referee: reads layers {layers:?}{}{}", globals.describe(), half.map_or(String::new(), |h| format!(", the {h:?} half")));
                 }
-                match game.submit_bytes(&model, &bytes) {
+                match machine.rule(game.needs(), |model| game.submit_bytes(model, &bytes)) {
                     Err(f) => super::verify::exit_referee_failure(f),
                     Ok(Err(v)) => {
                         eprintln!("VOID EVIDENCE at {at:?}: {v:?}");

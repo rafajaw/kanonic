@@ -14,6 +14,7 @@ pub mod sampler_gate;
 pub mod stage;
 pub mod descent;
 pub mod adjudicate;
+pub mod by_layer;
 pub mod game;
 #[cfg(test)]
 pub(crate) mod harness;

@@ -147,7 +147,7 @@ pub struct PostStream {
 
 /// The cadence a stream and a replay divide by: `1 ..= MAX_STATE_COMMIT_INTERVAL` (spec §8.4, rule 3). A stream or a
 /// replay of a request no one admitted refuses any other, rather than divide by zero or wrap.
-fn cadence_ok(k: u64) -> bool {
+pub(crate) fn cadence_ok(k: u64) -> bool {
     (1..=crate::request::MAX_STATE_COMMIT_INTERVAL).contains(&k)
 }
 
@@ -881,8 +881,34 @@ pub fn decision_last_trench(
 
 #[cfg(test)]
 mod tests {
-    use super::*;    use crate::honest::load_model_rooted;
-    use crate::harness::{run, N, PROMPT};
+    use super::*;
+    use crate::honest::load_model_rooted;
+    use crate::by_layer::{self, ByLayerError, Keep};
+    use crate::harness::{piece_loader, run, ScratchDir, N, PROMPT};
+
+    /// What a replay gave, after checking that the layer-by-layer replay gives the same.
+    fn both_ways<D: std::fmt::Debug + PartialEq>(whole: Result<Option<D>, PostsReplayError>, by_layer: Result<Option<D>, ByLayerError>) -> Result<Option<D>, PostsReplayError> {
+        let by_layer = by_layer.map_err(|e| match e {
+            ByLayerError::Replay(e) => e,
+            ByLayerError::Machine(e) => panic!("the layer-by-layer replay: this machine failed: {e}"),
+        });
+        assert_eq!(by_layer, whole, "the layer-by-layer replay gives the same");
+        whole
+    }
+
+    /// [`super::replay_posts`], both ways.
+    fn replay_posts(model: &Model, request: &InferenceRequest, posts: &[TrenchPost], start: &State) -> Result<Option<PostsDivergence>, PostsReplayError> {
+        let (load, dir) = (piece_loader(&model.cfg), ScratchDir::new());
+        let by_layer = by_layer::replay_posts(&load, &model.cfg, &dir.0, Keep::Comparison, request, posts, start).map(|(_, found)| found);
+        both_ways(super::replay_posts(model, request, posts, start), by_layer)
+    }
+
+    /// [`super::replay_decision`], both ways.
+    fn replay_decision(model: &Model, request: &DecisionRequest, stream: &DecisionStream, start: &State) -> Result<Option<DecisionDivergence>, PostsReplayError> {
+        let (load, dir) = (piece_loader(&model.cfg), ScratchDir::new());
+        let by_layer = by_layer::replay_decision(&load, &model.cfg, &dir.0, Keep::Comparison, request, stream, start).map(|(_, found)| found);
+        both_ways(super::replay_decision(model, request, stream, start), by_layer)
+    }
 
     fn stream_of(request: &InferenceRequest, posts: &[TrenchPost], stop: Option<usize>) -> Result<PostStream, (u64, PostError)> {
         let mut s = PostStream::new(request.clone(), stop, 163_840).expect("an admitted cadence");

@@ -171,20 +171,36 @@ fn values_of(model: &Model, start: &State, tokens: &[usize], first: u64, needed:
 /// its start, their paths from the party's digests and the game's transcript. `None` when no evidence is awaited or
 /// the digests are not of this trench's shape.
 pub fn evidence(game: &Game, model: &Model, held: &Held<'_>) -> Option<Evidence> {
+    if !held.digests.fits(game.shape()) {
+        return None;
+    }
+    let needed = awaited_inputs(game)?;
+    let values = values_of(model, held.start, game.ctx().tokens, game.passes().start, &needed);
+    evidence_from(game, held, &values)
+}
+
+/// The trace values the awaited evidence carries; `None` when no evidence is awaited.
+pub(crate) fn awaited_inputs(game: &Game) -> Option<Vec<Node>> {
+    let Phase::AwaitEvidence { at } = game.phase() else { return None };
+    let shape = game.shape();
+    Some(match at {
+        At::Node(node) => needed_inputs(shape, shape.rule(node)?),
+        At::Token(p) => head_inputs(shape, p - game.passes().start),
+        // The score game has its own evidence builder (`ScoreGame::evidence_layout`); the token game never awaits one.
+        At::Score(_) => return None,
+    })
+}
+
+/// The awaited evidence from `held` and the trace values it reads (`values`, one entry per pass up to the last one an
+/// input belongs to; the vectors outside [`awaited_inputs`] are not read).
+pub(crate) fn evidence_from(game: &Game, held: &Held<'_>, values: &[TraceValues]) -> Option<Evidence> {
     let Phase::AwaitEvidence { at } = game.phase() else { return None };
     let shape = *game.shape();
     if !held.digests.fits(&shape) {
         return None;
     }
     let (ctx, first) = (game.ctx(), game.passes().start);
-    let needed = match at {
-        At::Node(node) => needed_inputs(&shape, shape.rule(node)?),
-        At::Token(p) => head_inputs(&shape, p - first),
-        // The score game has its own evidence builder (`ScoreGame::evidence_layout`); the token game never awaits one.
-        At::Score(_) => return None,
-    };
-    let values = values_of(model, held.start, ctx.tokens, first, &needed);
-    let own = OwnTrench { data: held.digests.data(), values: &values, start: held.start, prev: held.prev.data() };
+    let own = OwnTrench { data: held.digests.data(), values, start: held.start, prev: held.prev.data() };
     Some(match at {
         At::Node(node) => evidence_for(&ctx, &shape, &own, game.known(), node),
         At::Token(p) => evidence_for_token(&shape, &own, game.known(), p - first),
@@ -197,6 +213,21 @@ pub fn evidence_bytes(game: &Game, model: &Model, held: &Held<'_>) -> Option<Vec
     crate::moves::encode_evidence(game.cfg(), &evidence(game, model, held)?)
 }
 
+/// The honest challenger's move at an awaited point, from its replay's divergence and its own digests of the trench.
+pub(crate) fn point_move(game: &Game, branches: &[(Node, Digest)], divergence: &PostsDivergence, digests: &TrenchDigests) -> Option<Move> {
+    let shape = game.shape();
+    if !digests.fits(shape) {
+        return None;
+    }
+    let i = first_difference(shape, branches, &digests.data())?;
+    if let PostsDivergence::Ops { first_token: Some(p), .. } = *divergence {
+        if game.passes().contains(&p) && head_inputs(shape, p - game.passes().start).iter().all(|&n| shape.precedes(n, branches[i].0)) {
+            return Some(Move::PointToken(p));
+        }
+    }
+    Some(Move::Point(i))
+}
+
 /// **The honest challenger's next move**, from its replay's first divergence (`own`); `None` when the game awaits no
 /// move of the challenger's, or shows no difference (the challenge was not this replay's).
 ///
@@ -205,19 +236,7 @@ pub fn evidence_bytes(game: &Game, model: &Model, held: &Held<'_>) -> Option<Vec
 /// it finishes on the token instead: those inputs are then its own values, authenticated by the transcript.
 pub fn challenger_move(game: &Game, model: &Model, own: &Diverged) -> Option<Move> {
     match game.phase() {
-        Phase::AwaitPoint { branches } => {
-            let shape = game.shape();
-            if !own.digests.fits(shape) {
-                return None;
-            }
-            let i = first_difference(shape, &branches, &own.digests.data())?;
-            if let PostsDivergence::Ops { first_token: Some(p), .. } = own.divergence {
-                if game.passes().contains(&p) && head_inputs(shape, p - game.passes().start).iter().all(|&n| shape.precedes(n, branches[i].0)) {
-                    return Some(Move::PointToken(p));
-                }
-            }
-            Some(Move::Point(i))
-        }
+        Phase::AwaitPoint { branches } => point_move(game, &branches, &own.divergence, &own.digests),
         Phase::AwaitEvidence { .. } => evidence(game, model, &Held { start: &own.start, prev: &own.prev, digests: &own.digests }).map(Move::Evidence),
         _ => None,
     }
@@ -229,7 +248,8 @@ mod tests {
     use crate::adjudicate::Invalid;
     use crate::game::{Outcome, Party, Refused, Void};
     use crate::honest::{load_model_rooted, tokens_rooted};
-    use crate::harness::{run, Run, N, PROMPT, TRUSTED};
+    use crate::by_layer::{self, Keep};
+    use crate::harness::{piece_loader, run, Run, ScratchDir, N, PROMPT, TRUSTED};
     use crate::layout::{MAX_REVEAL, REVEAL_LEVELS};
     use crate::posts::{replay_posts_kept, trench_passes, TrenchPost};
     use crate::start_roots::AuthorizedStartRoots;
@@ -330,12 +350,17 @@ mod tests {
         (outcome, game)
     }
 
-    /// [`play_out`], with the game's transcript: its target and every move's bytes, in order.
+    /// [`play_out`], with the game's transcript: its target and every move's bytes, in order. The layer-by-layer replay
+    /// of the same posts finds the same divergence and makes every move of the challenger's too.
     fn play_recorded(model: &Model, stream: &PostStream, authorized: &AuthorizedStartRoots, start: &State, def: &TrenchDigests) -> (Outcome, Game, Vec<u8>) {
         use crate::transcript::{encode_point, encode_target, encode_token_finish};
         let own = replay_posts_kept(model, stream.request(), stream.posts(), start).expect("a replay").expect("the premise: the replay disagrees");
+        let (load, dir) = (piece_loader(&model.cfg), ScratchDir::new());
+        let (by_layer, found) = by_layer::replay_posts(&load, &model.cfg, &dir.0, Keep::Evidence, stream.request(), stream.posts(), start).expect("a layer-by-layer replay");
+        assert_eq!(found.as_ref(), Some(&own.divergence), "the layer-by-layer replay finds the same divergence");
         let target = target_of(&own.divergence);
         let mut g = Game::open(stream, &TRUSTED, &model.cfg, authorized, target).expect("the challenge opens");
+        assert_eq!((by_layer.digests_before(g.trench()), by_layer.digests(g.trench())), (own.prev.clone(), own.digests.clone()), "and the same digests of the trench and of the one before");
         let mut transcript = encode_target(target).to_vec();
         loop {
             match g.phase() {
@@ -352,7 +377,9 @@ mod tests {
                 }
                 _ => {
                     assert_eq!(g.owes(), Some(Party::Challenger));
-                    match challenger_move(&g, model, &own).expect("the challenger's move") {
+                    let mv = challenger_move(&g, model, &own).expect("the challenger's move");
+                    assert_eq!(by_layer.challenger_move(&g, &own.divergence).expect("this machine's files").as_ref(), Some(&mv), "the layer-by-layer replay makes the same move");
+                    match mv {
                         Move::Point(i) => {
                             g.point(i).expect("a point");
                             transcript.extend_from_slice(&encode_point(i));
@@ -380,6 +407,7 @@ mod tests {
     #[test]
     fn an_honest_claim_is_never_convicted() {
         let model = load_model_rooted();
+        let load = piece_loader(&model.cfg);
         let prefix = prefix_state(&model);
         let (mut games, mut rule_points, mut token_games, mut undrawn) = (0usize, 0usize, 0usize, 0usize);
         // K = 1000 is a cadence longer than the reply: one trench of fewer than K passes.
@@ -389,11 +417,15 @@ mod tests {
             let stream = stream_of(&model, &r, &posts);
             let authorized = authorized_for(&r, &start);
             assert!(replay_posts_kept(&model, &r.request, &posts, &start).expect("a replay").is_none(), "K = {k}: nothing to dispute");
+            let dir = ScratchDir::new();
+            let (by_layer, found) = by_layer::replay_posts(&load, &model.cfg, &dir.0, Keep::Evidence, &r.request, &posts, &start).expect("a layer-by-layer replay");
+            assert_eq!(found, None, "K = {k}: nothing to dispute, layer by layer");
             for post in &posts {
                 let j = post.index;
                 // The defender is anyone: it replays the posts from the request's start.
                 let (at_start, digests) = trench_from(&model, &stream, 0, &start, j).expect("the trench");
                 let prev = if j == 1 { TrenchDigests::of_state(&at_start) } else { trench_from(&model, &stream, 0, &start, j - 1).expect("the previous trench").1 };
+                assert_eq!((by_layer.digests_before(j), by_layer.digests(j)), (prev.clone(), digests.clone()), "K = {k}, trench {j}: the digests, layer by layer");
                 let held = Held { start: &at_start, prev: &prev, digests: &digests };
                 let mut open = vec![Game::open(&stream, &TRUSTED, &model.cfg, &authorized, Target::Trench(j)).expect("a challenge opens")];
                 rule_points += open[0].shape().nodes().into_iter().filter(|&n| open[0].shape().rule(n).is_some()).count();
@@ -413,6 +445,7 @@ mod tests {
                         }
                         Phase::AwaitEvidence { at } => {
                             let ev = evidence(&g, &model, &held).expect("the defender's evidence");
+                            assert_eq!(by_layer.evidence(&g, &prev, &digests).expect("this machine's files").as_ref(), Some(&ev), "K = {k}, trench {j}: the evidence at {at:?}, layer by layer");
                             assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Ok(Outcome::Refuted { trench: j, at })), "K = {k}, start {}, trench {j}: {at:?}", start.pos);
                             games += 1;
                         }
@@ -424,6 +457,7 @@ mod tests {
                         Ok(mut g) => {
                             assert_eq!(g.reveals(), 0);
                             let ev = evidence(&g, &model, &held).expect("the defender's evidence");
+                            assert_eq!(by_layer.evidence(&g, &prev, &digests).expect("this machine's files").as_ref(), Some(&ev), "K = {k}: the token evidence at pass {p}, layer by layer");
                             assert_eq!(submit_as_bytes(&mut g, &model, &ev), Ok(Ok(Outcome::Refuted { trench: j, at: At::Token(p) })), "K = {k}, start {}: the token drawn at pass {p}", start.pos);
                             token_games += 1;
                         }

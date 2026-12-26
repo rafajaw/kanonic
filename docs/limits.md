@@ -88,8 +88,10 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
 
   The requester's `K` and the context therefore set what a referee receives and computes. The core caps `K` at 1024;
   the context is the embedder's to cap ([`SECURITY_CONSIDERATIONS.md`](../SECURITY_CONSIDERATIONS.md) §2, §5).
-- **The keys and values an MLA rule derives** are bounded by the attention set, not the cache: 2,048 rows at K3.1 Pro
-  (`Model::prepare_lazy_mla`).
+- **The keys and values an MLA rule derives** are bounded by the attention set, not the cache (`Model::prepare_lazy_mla`): at
+  K3.1 Pro 2,048 rows between passes, and at most 4,097 (0.4 GB) while a pass runs, its new rows made before the old ones
+  go. A `--by-layer` replay keeps to the same bound: with more than 2,048 positions cached, a pass derives again the rows
+  that come back into its set, and takes longer than in a replay that holds them all.
 - **A chunk's head is held on the host whole** during a replay or a token check: 12 bytes a logit for the chunk's raw
   rows, then 8 while the draws are made. At K3.1 Pro's vocabulary (163,840) that is about 0.25 GB at a chunk of 128
   positions, a card's default tile, and about 4.03 GB at 2,048, the FP64 route's tile or `--chunk 2048`; on a card's
@@ -100,6 +102,10 @@ your system must bound (the context, the deadlines, the referees' hardware) and 
   (`play::trench_from`). These are the operator's own files: a wrong one makes only its own answers void. A defender
   that kept nothing replays the posts from the start.
 - **The challenger's evidence** costs one more replay of the disputed trench, keeping only the vectors the rule reads.
+  With `--by-layer` the evidence of a layer's rule costs more: that layer's attention runs again from the request's
+  start, up to the trench for an attention or a state rule and up to the disputed pass for an FFN rule, so a dispute late
+  in a long claim takes longer at any `K`. That replay also names no divergence before every pass the posts cover has gone
+  through every layer. A challenger's deadline must allow for both. The referee's own work is the same.
 - **A party's work in a dispute.** The evidence's paths are read from the trench's digests, kept once per evidence
   (`Shape::keep`): at K3.1 Pro's shape and `K = 1024`, 191,581 inner nodes combined once for the largest evidence
   (`layout::tests::the_kept_cost_at_k31_shape`). A reveal and a first difference each hash the pointed subtree once. On

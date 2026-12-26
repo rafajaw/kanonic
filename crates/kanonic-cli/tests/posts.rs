@@ -15,6 +15,10 @@ fn root() -> PathBuf {
 }
 
 fn kanonic(args: &[&str]) -> (i32, String) {
+    common::both_ways(args, &run_once)
+}
+
+fn run_once(args: &[&str]) -> (i32, String) {
     let out = Command::new(common::bin_path(args)).args(common::explicit(args)).current_dir(root()).output().expect("run kanonic");
     (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }

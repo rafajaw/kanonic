@@ -15,7 +15,7 @@ fn root() -> PathBuf {
 }
 
 fn kanonic(args: &[&str]) -> (i32, String) {
-    kanonic_env(args, None)
+    common::both_ways(args, &|args| kanonic_env(args, None))
 }
 
 /// `kanonic` with the host device's fault seed set (`Some(n)`: its n-th memory call fails, and every later one) or
@@ -79,6 +79,12 @@ fn the_game_is_played_to_its_end_through_the_binary() {
         assert!(root().join(format!("{OUT}/honest-op/trench-{j}.bin")).exists(), "the operator keeps trench {j}'s digests");
     }
     let (rc, log) = dispute("honest", "honest-op", &[]);
+    for command in ["challenge", "dispute"] {
+        let (posts, operator) = (format!("{OUT}/honest"), format!("{OUT}/honest-op"));
+        let mut args = vec![command, "--posts", &posts];
+        args.extend(["--operator", &operator].iter().filter(|_| command == "dispute"));
+        common::no_room(&args, &|args| kanonic_env(args, None));
+    }
     assert!(rc == 0 && log.contains("NO DIVERGENCE"), "the honest posts: {log}");
 
     // Faults a consistent operator commits: its kept digests open the posted root, and the game convicts each at a

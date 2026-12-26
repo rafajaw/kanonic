@@ -180,6 +180,17 @@ pub fn load_model_at(p: &MachinePaths) -> Model {
     Model::new(cfg, weights, luts).expect("model")
 }
 
+/// One piece of the model at `p`: what `opts` selects, and nothing else in memory. The error is the config's or the
+/// loader's own message.
+pub fn load_piece_at(p: &MachinePaths, opts: &kanonic_load::weights::LoadOptions) -> Result<Model, String> {
+    let cfg = p.config()?;
+    let weights = match &p.weights {
+        None => kanonic_load::weights::load_weights_with(&p.ckpt, &cfg, opts)?,
+        Some(_) => kanonic_load::weights::load_weights_from(p.verified(), &cfg, opts)?,
+    };
+    Model::new(cfg, weights, Luts::from_spec())
+}
+
 /// **Open a file only if it is a REGULAR file.** `File::open` on a named pipe blocks until a writer appears, so a FIFO
 /// in a posts directory hung a reader forever. Every file a tool reads from a path it was given goes
 /// through this or [`read_regular`]: a post, a transcript, a kept trench or snapshot, a start state, a start-root set, an

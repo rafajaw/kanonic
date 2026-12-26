@@ -112,7 +112,7 @@ pub fn main() {
     let mut model = load_model_at(&machine);
     let device = super::gpu::install_device(&a, &mut model, TOOL);
     let model = model;
-    let start = super::challenge::posts_start_state(&a, &model, &admitted, TOOL);
+    let start = super::challenge::posts_start_state(&a, &admitted, TOOL);
     let chunk = asked_chunk.unwrap_or_else(|| model.replay_tile());
     eprintln!("{TOOL}: chunks of {chunk} pass(es)");
     // The run's own time: the model's load and the device's opening are not in it. Every chunk's logits are read back

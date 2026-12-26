@@ -118,3 +118,29 @@ pub(crate) fn holding(piece: Piece) -> Model {
     let weights = load_weights_with(&ckpt, &cfg, &opts).expect("a partial load");
     Model::new(cfg, weights, Luts::from_spec()).expect("a partial model")
 }
+
+/// What a party with the fixture on its disk and `cfg` as its config loads for a layer-by-layer replay.
+pub(crate) fn piece_loader(cfg: &K3Config) -> impl Fn(&crate::by_layer::Piece) -> Result<Model, String> + '_ {
+    crate::honest::ensure_fixture();
+    let ckpt = repo_root().join(kanonic_machine::fixture::DIR);
+    move |piece| Model::new(cfg.clone(), load_weights_with(&ckpt, cfg, &piece.options())?, Luts::from_spec())
+}
+
+/// A new empty directory, removed when dropped.
+pub(crate) struct ScratchDir(pub(crate) std::path::PathBuf);
+
+impl ScratchDir {
+    pub(crate) fn new() -> ScratchDir {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kanonic-by-layer-test-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a new directory");
+        ScratchDir(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

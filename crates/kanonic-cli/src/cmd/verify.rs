@@ -370,7 +370,7 @@ fn print_run(model: &kanonic_machine::model::Model, calls: &Option<std::rc::Rc<s
 /// The referee's model, through `kanonic-api`: exactly the piece the transcript needs, from the trusted
 /// checkpoint or from the fetched and checked files. A model that does not load (outside the load bound, a file the
 /// loader refuses) is "could not rule", exit 3: no ruling and no void, never a panic.
-fn load_referee_model(
+pub(super) fn load_referee_model(
     machine: &kanonic_dispute::honest::MachinePaths,
     layers: &[usize],
     globals: &kanonic_api::Globals,
