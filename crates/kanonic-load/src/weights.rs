@@ -469,6 +469,13 @@ impl LazyExperts {
 /// Map `rows x cols` bf16 words (row-major) to the §3.2 grid, one exponent
 /// per row.
 pub(crate) fn quantize_rows_bf16(words: &[u16], rows: usize, cols: usize) -> crate::Result<(Vec<i16>, Vec<i32>)> {
+    let (mut q, mut e_rows) = (Vec::with_capacity(rows * cols), Vec::with_capacity(rows));
+    append_quantized_rows(words, rows, cols, &mut q, &mut e_rows)?;
+    Ok((q, e_rows))
+}
+
+/// [`quantize_rows_bf16`], its rows appended to `q` and `e_rows`. After an error the two hold some of the rows.
+fn append_quantized_rows(words: &[u16], rows: usize, cols: usize, q: &mut Vec<i16>, e_rows: &mut Vec<i32>) -> crate::Result<()> {
     if words.len() != rows * cols {
         return Err(format!(
             "quantize_rows_bf16: {} words for {rows}x{cols}",
@@ -486,14 +493,37 @@ pub(crate) fn quantize_rows_bf16(words: &[u16], rows: usize, cols: usize) -> cra
         }
         Ok((q, e_rows))
     });
-    let mut q = Vec::with_capacity(rows * cols);
-    let mut e_rows = Vec::with_capacity(rows);
     for part in parts {
         let (pq, pe) = part?;
         q.extend_from_slice(&pq);
         e_rows.extend_from_slice(&pe);
     }
-    Ok((q, e_rows))
+    Ok(())
+}
+
+/// The file bytes a 2-D tensor is read by at most (128 MiB): a load holds the operand it builds and a few pieces of this
+/// size, never the whole tensor's stored bytes or words beside it. A multiple of the 1 MiB group a fetching referee
+/// checks, so cutting a tensor into pieces fetches no group twice.
+const ROWS_PIECE: u64 = 128 << 20;
+
+/// The 2-D tensor `raw_name` on the §3.2 grid, one exponent per row: [`quantize_rows_bf16`] over the tensor's rows, a
+/// piece of the file at a time ([`SafeTensorsFile::read_rows_as_bf16`]). Rows are independent, so the values are the whole
+/// tensor's. The first row that does not convert is the error, and only once every piece has been read: a file that
+/// cannot be read is that failure first, whatever its rows hold.
+fn read_and_quantize_rows(st: &mut SafeTensorsFile, raw_name: &str, canon: &str, rows: usize, cols: usize, piece: u64) -> crate::Result<(Vec<i16>, Vec<i32>)> {
+    let mut q: Vec<i16> = Vec::with_capacity(rows * cols);
+    let mut e_rows: Vec<i32> = Vec::with_capacity(rows);
+    let mut failed: Option<String> = None;
+    st.read_rows_as_bf16(raw_name, piece, |words| {
+        if failed.is_none() {
+            failed = append_quantized_rows(words, words.len() / cols, cols, &mut q, &mut e_rows).err();
+        }
+    })?;
+    match failed {
+        Some(e) => Err(format!("{canon}: {e}")),
+        None if q.len() == rows * cols && e_rows.len() == rows => Ok((q, e_rows)),
+        None => Err(format!("{canon}: {} values and {} rows read for {rows}x{cols}", q.len(), e_rows.len())),
+    }
 }
 
 /// One row of §3.2: append the row's int16 values to `q` and return its exponent. `dy` is scratch of the row's width.
@@ -975,6 +1005,15 @@ pub fn load_weights_from(
         }
         let file = file_of.get(raw_name).expect("in the map").clone();
         let st = shards.get(&file)?;
+        // A 2-D matmul tensor (the head is the largest) goes to its operand a piece of rows at a time.
+        let info = st.info(raw_name)?.clone();
+        let by_rows = info.shape.len() == 2 && info.numel() > 0 && info.dtype != Dtype::U8 && !is_expert_tensor(&canon) && !is_a_log(&canon);
+        if by_rows {
+            let (rows, cols) = (info.shape[0], info.shape[1]);
+            let (q, e_rows) = read_and_quantize_rows(st, raw_name, &canon, rows, cols, ROWS_PIECE)?;
+            tensors.insert(canon, Operand::Int16(Int16Tensor { shape: info.shape, rows, cols, q, e_rows, per_tensor: false }));
+            continue;
+        }
         let (info, mut words) = st.read_as_bf16(raw_name)?;
         let shape = info.shape.clone();
 
@@ -1368,5 +1407,238 @@ mod decode_conformance_tests {
             }
         }
         assert!(n[0] >= 500 && n[1] >= 450 && n[2] >= 100 && n[3] >= 350, "short vector file: {n:?}");
+    }
+}
+
+/// The loader reads a 2-D tensor in pieces of the file ([`read_and_quantize_rows`]): the operand, the errors and the bytes
+/// asked for are those of the whole-tensor read it replaces ([`SafeTensorsFile::read_as_bf16`], then
+/// [`quantize_rows_bf16`]).
+#[cfg(test)]
+mod rows_in_pieces_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    type Quantized = crate::Result<(Vec<i16>, Vec<i32>)>;
+
+    /// The read this replaces: the whole tensor's words, then its rows.
+    fn whole(st: &mut SafeTensorsFile, name: &str) -> Quantized {
+        let (info, words) = st.read_as_bf16(name)?;
+        quantize_rows_bf16(&words, info.shape[0], info.shape[1]).map_err(|e| format!("{name}: {e}"))
+    }
+
+    fn in_pieces(st: &mut SafeTensorsFile, name: &str, piece: u64) -> Quantized {
+        let shape = st.info(name)?.shape.clone();
+        read_and_quantize_rows(st, name, name, shape[0], shape[1], piece)
+    }
+
+    /// `rows x cols` finite bf16 words: rows of zeros, of subnormals and of the largest exponents among the others.
+    fn finite_words(rows: usize, cols: usize, mut s: u64) -> Vec<u16> {
+        (0..rows * cols)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let w = s as u16;
+                match (i / cols) % 7 {
+                    0 => 0,
+                    1 => w & 0x807f,
+                    2 => (w & 0x80ff) | 0x7e00,
+                    _ if (w >> 7) & 0xff == 0xff => w & 0xfeff,
+                    _ => w,
+                }
+            })
+            .collect()
+    }
+
+    /// The bytes of a checkpoint file: a header of ODD length (so no tensor starts at an even offset), then a 1-D tensor
+    /// before and after three 2-D tensors, one of each stored type.
+    fn file_bytes(rows: usize, cols: usize) -> Vec<u8> {
+        let w = finite_words(rows, cols, 0x9E37_79B9_7F4A_7C15);
+        let bf: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        // A bf16 word is an f32 with 16 more bits: some below, at and above the tie. A zero word stays zero.
+        let f32s: Vec<u8> = w.iter().enumerate().flat_map(|(i, &x)| ((u32::from(x) << 16) | if x == 0 { 0 } else { [0, 0x7fff, 0x8000, 0x8001][i % 4] }).to_le_bytes()).collect();
+        let f16s: Vec<u8> = w.iter().map(|&x| if (x >> 10) & 0x1f == 0x1f { x & 0xbfff } else { x }).flat_map(|x| x.to_le_bytes()).collect();
+        let edge = [1u8, 0x3f];
+        let parts: [(&str, &str, Vec<usize>, &[u8]); 5] =
+            [("a_edge", "BF16", vec![1], &edge), ("bf16", "BF16", vec![rows, cols], &bf), ("f16", "F16", vec![rows, cols], &f16s), ("f32", "F32", vec![rows, cols], &f32s), ("z_edge", "BF16", vec![1], &edge)];
+        let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+        for (name, dtype, shape, bytes) in parts {
+            header.insert(name.into(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [data.len(), data.len() + bytes.len()] }));
+            data.extend_from_slice(bytes);
+        }
+        let mut h = serde_json::to_vec(&serde_json::Value::Object(header)).expect("json");
+        if h.len() % 2 == 0 {
+            h.push(b' ');
+        }
+        let mut out = (h.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&h);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn write(case: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("kanonic-load-rows-{case}-{}.safetensors", std::process::id()));
+        std::fs::write(&p, bytes).expect("write");
+        p
+    }
+
+    const TENSORS: [&str; 3] = ["bf16", "f16", "f32"];
+    const ROWS: usize = 23;
+    const COLS: usize = 5;
+
+    /// The piece sizes that cut a row, a word and nothing: one byte, around a row of each stored width, around the whole
+    /// file, and the loader's own.
+    fn pieces(file_len: usize) -> Vec<u64> {
+        let (r2, r4, n) = ((COLS * 2) as u64, (COLS * 4) as u64, file_len as u64);
+        vec![1, 2, 3, r2 - 1, r2, r2 + 1, r4 - 1, r4, r4 + 1, 3 * r4 + 1, n / 2, n - 1, n, n + 1, ROWS_PIECE]
+    }
+
+    #[test]
+    fn the_operand_is_the_whole_reads_at_every_piece_size() {
+        let bytes = file_bytes(ROWS, COLS);
+        let p = write("equal", &bytes);
+        let mut st = SafeTensorsFile::open(&p).expect("open");
+        for name in TENSORS {
+            assert_eq!(st.byte_range(name).expect("range").1.start % 2, 1, "the premise: `{name}` starts at an odd offset");
+            let want = whole(&mut st, name).expect("finite");
+            assert!(want.0.iter().any(|&v| v != 0) && want.1.contains(&ZERO_ROW_EXP), "the premise: `{name}` holds values and a zero row");
+            for piece in pieces(bytes.len()) {
+                assert!(in_pieces(&mut st, name, piece).as_ref() == Ok(&want), "`{name}` in pieces of {piece} bytes differs from the whole read");
+            }
+        }
+        std::fs::remove_file(&p).expect("remove");
+    }
+
+    /// A damaged file fails as the whole read fails, word for word: a word that is not finite (in the first row, in the
+    /// last, and in both, where the first is named), a file cut inside the tensor, at its last byte or before it, and
+    /// both damages at once, where the read's failure is the one reported.
+    #[test]
+    fn a_damaged_file_fails_as_the_whole_read_does() {
+        let good = file_bytes(ROWS, COLS);
+        let p = write("premise", &good);
+        let range = SafeTensorsFile::open(&p).expect("open").byte_range("bf16").expect("range").1;
+        std::fs::remove_file(&p).expect("remove");
+        // The words 0x7f80 (infinity) and 0x7fc1 (not a number), told apart by the message.
+        let (first, last) = (range.start + 2, range.end - 2);
+        let put = |at: usize, w: u16, b: &mut Vec<u8>| b[at..at + 2].copy_from_slice(&w.to_le_bytes());
+        type Case<'a> = (&'a str, Vec<(usize, u16)>, usize, &'a str);
+        let n = good.len();
+        let cases: Vec<Case> = vec![
+            ("first-row", vec![(first, 0x7f80)], n, "bf16: "),
+            ("last-row", vec![(last, 0x7fc1)], n, "bf16: "),
+            ("both-rows", vec![(first, 0x7f80), (last, 0x7fc1)], n, "bf16: "),
+            ("cut-inside", vec![], range.start + 3 * COLS * 2 + 1, "read failed for `bf16`"),
+            ("cut-last-byte", vec![], range.end - 1, "read failed for `bf16`"),
+            ("cut-before", vec![], range.start, "read failed for `bf16`"),
+            ("bad-word-and-cut", vec![(first, 0x7f80)], range.end - 1, "read failed for `bf16`"),
+        ];
+        for (case, words, len, mark) in cases {
+            let mut b = good.clone();
+            for (at, w) in words {
+                put(at, w, &mut b);
+            }
+            b.truncate(len);
+            let p = write(case, &b);
+            let mut st = SafeTensorsFile::open(&p).expect("the header is whole");
+            let want = whole(&mut st, "bf16").expect_err("the case is a failure");
+            assert!(want.contains(mark), "{case}: the premise: the whole read fails with `{mark}`: {want}");
+            for piece in pieces(good.len()) {
+                assert_eq!(in_pieces(&mut st, "bf16", piece).expect_err("a failure"), want, "{case}, in pieces of {piece} bytes");
+            }
+            std::fs::remove_file(&p).expect("remove");
+        }
+    }
+
+    /// A provider with no local path that records what it is asked for, and stops serving after `serves` reads.
+    struct Asked {
+        bytes: Vec<u8>,
+        asked: Mutex<Vec<(u64, u64)>>,
+        serves: usize,
+    }
+
+    impl crate::files::CheckpointFiles for Asked {
+        fn has(&self, _: &str) -> bool {
+            true
+        }
+        fn len(&self, _: &str) -> crate::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read(&self, _: &str, start: u64, len: u64) -> crate::Result<Vec<u8>> {
+            let mut asked = self.asked.lock().expect("the list");
+            if asked.len() >= self.serves {
+                return Err("no source serves it".into());
+            }
+            asked.push((start, start + len));
+            Ok(self.bytes[start as usize..(start + len) as usize].to_vec())
+        }
+    }
+
+    /// The ranges asked for tile the tensor once, in order, and are cut only at multiples of the piece: a provider that
+    /// reads in groups dividing the piece fetches exactly the groups one whole read fetches. A provider that fails at any
+    /// of them is an error, never a shorter operand.
+    #[test]
+    fn a_fetched_tensor_is_asked_for_once_and_a_failed_piece_is_an_error() {
+        let bytes = file_bytes(ROWS, COLS);
+        let open = |serves: usize| {
+            let files = Arc::new(Asked { bytes: bytes.clone(), asked: Mutex::new(Vec::new()), serves });
+            let st = SafeTensorsFile::open_in(&(Arc::clone(&files) as Arc<dyn crate::files::CheckpointFiles>), "x.safetensors").expect("the header");
+            (files, st)
+        };
+        for name in TENSORS {
+            for piece in [1u64, 7, 64, 100, bytes.len() as u64, ROWS_PIECE] {
+                let (files, mut st) = open(usize::MAX);
+                let range = st.byte_range(name).expect("range").1;
+                let header = files.asked.lock().expect("the list").len();
+                in_pieces(&mut st, name, piece).expect("served");
+                let asked = files.asked.lock().expect("the list")[header..].to_vec();
+                assert_eq!((asked[0].0, asked[asked.len() - 1].1), (range.start as u64, range.end as u64), "`{name}`, {piece}: the tensor's own span");
+                assert!(asked.windows(2).all(|w| w[0].1 == w[1].0 && w[0].1 % piece == 0), "`{name}`, {piece}: cut elsewhere, or a byte asked for twice: {asked:?}");
+                for k in [0, asked.len() / 2, asked.len() - 1] {
+                    let (_, mut st) = open(header + k);
+                    let e = in_pieces(&mut st, name, piece).expect_err("a piece was not served");
+                    assert!(e.contains("read failed") && e.contains("no source serves it"), "`{name}`, {piece}, piece {k}: {e}");
+                }
+            }
+        }
+    }
+
+    /// The loader's piece is whole groups of a fetching referee's (1 MiB, `kanonic_commit`): the bytes a referee fetches for
+    /// a tensor do not depend on the cut.
+    #[test]
+    fn the_loaders_piece_is_a_multiple_of_a_mebibyte() {
+        assert!(ROWS_PIECE > 0 && ROWS_PIECE % (1 << 20) == 0);
+    }
+
+    /// Every 2-D tensor the loader reads by rows, in the real shards present under `out/k31-real/shards`: the operand is the
+    /// whole read's.
+    #[test]
+    #[ignore = "reads the real checkpoint's shards (about 7 GB of memory)"]
+    fn the_real_shards_load_as_the_whole_read_does() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/k31-real/shards");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).expect("the directory").map(|e| e.expect("entry").path()).filter(|p| p.extension().is_some_and(|x| x == "safetensors")).collect();
+        files.sort();
+        let (mut tensors, mut cut, mut values) = (0usize, 0usize, 0usize);
+        for f in &files {
+            let mut st = SafeTensorsFile::open(f).expect("open");
+            let names: Vec<String> = st.names().map(str::to_string).collect();
+            for raw in names {
+                let Some(canon) = canonical_name(&raw) else { continue };
+                let (info, range) = st.byte_range(&raw).expect("info");
+                if info.shape.len() != 2 || info.dtype == Dtype::U8 || is_expert_tensor(&canon) || is_a_log(&canon) {
+                    continue;
+                }
+                let got = in_pieces(&mut st, &raw, ROWS_PIECE).expect("loads");
+                assert!(got == whole(&mut st, &raw).expect("loads"), "`{raw}` differs from the whole read");
+                tensors += 1;
+                values += got.0.len();
+                let pieces = (range.end as u64 - 1) / ROWS_PIECE - range.start as u64 / ROWS_PIECE + 1;
+                cut += usize::from(pieces > 1);
+                if canon == "lm_head.weight" {
+                    println!("the head: {:?}, {pieces} pieces, equal", info.shape);
+                }
+            }
+        }
+        assert!(tensors > 0 && cut > 0, "the premise: a tensor is cut");
+        println!("{} files, {tensors} tensors ({cut} of more than one piece), {values} values: all equal", files.len());
     }
 }

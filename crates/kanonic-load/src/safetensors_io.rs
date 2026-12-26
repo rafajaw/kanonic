@@ -194,6 +194,46 @@ impl SafeTensorsFile {
         Ok((info, words))
     }
 
+    /// The rows of the 2-D tensor `name` as bf16 words, by [`Self::read_as_bf16`]'s rule, in row order: `each` is given
+    /// one or more whole rows at a time, so no caller needs the whole tensor's words in memory. The file is read in
+    /// pieces that end at multiples of `piece` bytes of the FILE: where the provider reads in groups whose size divides
+    /// `piece`, no group is read twice. The pieces are read to the end whatever `each` does with them, so a file that
+    /// cannot be read is this function's error, as it is [`Self::read_as_bf16`]'s.
+    pub fn read_rows_as_bf16(&mut self, name: &str, piece: u64, mut each: impl FnMut(&[u16])) -> crate::Result<TensorInfo> {
+        let info = self.info(name)?.clone();
+        let [_, cols] = info.shape[..] else {
+            return Err(format!("safetensors: `{name}` is not 2-D: {:?}", info.shape));
+        };
+        let row = cols * info.dtype.byte_width();
+        if row == 0 || piece == 0 {
+            return Err(format!("safetensors: `{name}` has no bytes to read by rows, or a piece of 0 bytes"));
+        }
+        let (mut at, end) = (self.data_start + info.begin, self.data_start + info.end);
+        // The row a piece ends inside: its bytes so far, less than one row.
+        let mut held: Vec<u8> = Vec::with_capacity(row);
+        while at < end {
+            let to = ((at / piece + 1) * piece).min(end);
+            let read = self.backing.read_at(at, to - at, &format!("`{name}`"))?;
+            at = to;
+            let mut rest = &read[..];
+            if !held.is_empty() {
+                let (a, b) = rest.split_at(rest.len().min(row - held.len()));
+                held.extend_from_slice(a);
+                rest = b;
+                if held.len() == row {
+                    each(&bf16_words(info.dtype, &held, name)?);
+                    held.clear();
+                }
+            }
+            let (whole, part) = rest.split_at(rest.len() / row * row);
+            if !whole.is_empty() {
+                each(&bf16_words(info.dtype, whole, name)?);
+            }
+            held.extend_from_slice(part);
+        }
+        Ok(info)
+    }
+
     /// Row `row` of the 2-D tensor `name` as bf16 words, by [`Self::read_as_bf16`]'s rule, reading that row's bytes
     /// alone (a referee that reads one embedding row).
     pub fn read_row_as_bf16(&mut self, name: &str, row: usize) -> crate::Result<(TensorInfo, Vec<u16>)> {

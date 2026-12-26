@@ -30,14 +30,15 @@ For contributors, human or AI. The README says what this is; `docs/` has the det
   example `systemd-run --user --scope -p MemoryMax=12G -- …`), one heavy job at a time.
   - The game through the binary: `cargo test --release --offline -p kanonic-cli --test dispute -- --nocapture`.
   - The game's library tests: `cargo test --release --offline -p kanonic-dispute --lib play::`.
-- **Opt-in tests (`--ignored`) need files this repository never ships.** They read each from a path you give. The
-  config and tokenizer tests check the file's pinned hash before use (BLAKE3; Hugging Face's own SHA-256 for its LFS
-  files); the layer tests (`K3Q_K31_CKPT`) read the directory as given:
+- **Opt-in tests (`--ignored`) need files this repository never ships.** They read each from a path you give,
+  or from `out/k31-real`. The config and tokenizer tests check the file's pinned hash before use (BLAKE3; Hugging Face's
+  own SHA-256 for its LFS files); the layer tests (`K3Q_K31_CKPT`) and those of `out/k31-real` read the files as given:
   - `K3Q_K31_CONFIG` (K3.1 Pro's `config.json`): `k31_pro_config_passes_the_fixed_value_check`;
   - `K3Q_K31_CKPT` (K3.1 Pro's layer-1 shard): `k31_layer1_halves_partition`, `k31_layer1_one_half`;
   - `K3Q_K31_TIKTOKEN`, `K3Q_K31_TOKENIZER_CONFIG` and vectors derived from the model's vocabulary (not shipped):
     `k31_tokenizer_matches_the_official_engine`;
   - `K3Q_K31_TOKENIZER_CONFIG` and `K3Q_K31_CONFIG` (both pinned): `the_control_token_table_is_the_models_own`;
+  - `out/k31-real/shards` (K3.1 Pro's shards at hand): `the_real_shards_load_as_the_whole_read_does`;
   - `K3Q_K31_FETCH`, `K3Q_K31_PIECE` (K3.1 Pro's shards and a local commitment of them): `k31_one_piece_fetched`.
 
   The others are timing probes, the GPU engine's C checks, and `skipped_paths_cannot_move_the_claim` (a long fixture
@@ -80,6 +81,6 @@ For contributors, human or AI. The README says what this is; `docs/` has the det
 ## What is never committed here
 
 - Model weights.
-- Moonshot's files: configs, tokenizer, code. The opt-in tests read them from a path you give and check their pinned
-  hash.
+- Moonshot's files: configs, tokenizer, code. The opt-in tests read them from this machine; the list above says
+  which of them check the pinned hash.
 - Private fixtures.

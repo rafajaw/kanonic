@@ -166,8 +166,8 @@ which needs a C compiler).
   segment by segment, never as one rendered string with control tokens on. The control tokens, and an allowlist gate
   over ids, are `kanonic_dispute::request::K31_CONTROL_TOKENS` and `get_first_control_token`
   (`SECURITY_CONSIDERATIONS.md` §5, duty 16).
-- **The model's files** (weights, configs, the tokenizer's vocabulary) come from the model's publisher; the opt-in
-  tests that need one read it from a path you give and check its pinned hash.
+- **The model's files** (weights, configs, the tokenizer's vocabulary) come from the model's publisher; [`AGENTS.md`](../AGENTS.md)
+  lists the opt-in tests that need one, and which of them check its pinned hash.
 
 ## The machine's numeric boundaries
 

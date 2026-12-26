@@ -11,7 +11,7 @@ First supported model: Kimi K3.1 Pro.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![Rust 1.100.0](https://img.shields.io/badge/rust-1.100.0-orange?logo=rust)](rust-toolchain.toml)
-[![Tests: 450 passing](https://img.shields.io/badge/tests-450%20passing-brightgreen)](docs/results.md)
+[![Tests: 454 passing](https://img.shields.io/badge/tests-454%20passing-brightgreen)](docs/results.md)
 
 </div>
 
@@ -58,7 +58,7 @@ option ([a decision claim](#a-decision-claim)).
 | **Small proofs** | a third party re-checks a ruling in seconds, holding one piece of the model ([protocol](docs/protocol.md)) |
 | **CPU or GPUs** | the same posts on a CPU, on one GPU, or across several: the model split by layers (`--gpu-devices N`) or its products by rows (`--gpu-shard N`) ([cli](docs/cli.md)) |
 | **Proved in Lean** | the foundations, formally: 648 theorems over 65 modules, no `sorry`, no added axiom ([what is proved](#proved-not-just-tested)) |
-| **Tested** | 450 tests; conformance vectors from independent reference implementations, read by the Rust machine and by the Lean definitions alike |
+| **Tested** | 454 tests; conformance vectors from independent reference implementations, read by the Rust machine and by the Lean definitions alike |
 
 > [!NOTE]
 > **Integrators** (a chain, or any system that settles disputes): read
@@ -153,8 +153,8 @@ Run everything from the repository root.
 The weights are not in this repository. Fetch them from their publisher (revision `d9e99b0`, about 1.56 TB), and
 compute the model root you will trust with `kanonic model-root DIR`. A GPU is opened with `--gpu FILE.ptx
 --gpu-test-vectors DIR` and qualified on known answers before it serves; `--gpu-devices N` splits the model by layers
-across N cards, and `--gpu-shard N` its products by rows ([`docs/cli.md`](docs/cli.md)). The few tests that need one
-of the model's files are opt-in: they read it from a path you give and refuse it unless its hash is the pinned one.
+across N cards, and `--gpu-shard N` its products by rows ([`docs/cli.md`](docs/cli.md)). The few tests that need the
+model's files are opt-in; [`AGENTS.md`](AGENTS.md) lists them, and which of them check a file's pinned hash.
 
 **The model's license.** Kimi K3.1 Pro is released by Moonshot AI under its own license: MIT plus conditions for large
 commercial deployments. Running it through this code binds you to that license. As read at revision `d9e99b0`:
